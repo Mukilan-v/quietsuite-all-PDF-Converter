@@ -192,7 +192,12 @@ export default function App() {
         <div className="intro-blur-veil" aria-hidden="true">
           <div className="intro-veil-pill">
             <div className="intro-veil-brand">
-              <span className="brand-mark" style={{ width: 26, height: 26, fontSize: 11 }}>QS</span>
+              <img
+                src="./icons/icon-192.png?v=4"
+                alt="QuietSuite.all"
+                className="brand-mark"
+                style={{ width: 26, height: 26, objectFit: 'cover', background: 'transparent' }}
+              />
               <span>QuietSuite.all</span>
             </div>
             <div className="intro-veil-welcome">Welcome to your 100% offline workspace</div>
@@ -203,7 +208,12 @@ export default function App() {
       {/* Unified Top Studio Header */}
       <header className="studio-header">
         <button className="header-brand" onClick={() => setActiveTab('hub')} title="QuietSuite.all Workspace">
-          <span className="brand-mark">QS</span>
+          <img
+            src="./icons/icon-192.png?v=4"
+            alt="QuietSuite.all"
+            className="brand-mark"
+            style={{ objectFit: 'cover', background: 'transparent' }}
+          />
           <span className="header-brand-name">QuietSuite.all</span>
         </button>
 

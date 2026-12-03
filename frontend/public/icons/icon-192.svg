@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-  <rect width="192" height="192" rx="40" fill="#181a1e" />
-  <rect x="8" y="8" width="176" height="176" rx="34" fill="none" stroke="#3b6ea5" stroke-width="3" opacity="0.65" />
-  <polygon points="96,38 148,134 44,134" fill="none" stroke="#a1a8b3" stroke-width="10" stroke-linejoin="round" />
-  <circle cx="96" cy="98" r="15" fill="#3b6ea5" />
+  <path d="M40 0 H134 L192 58 V152 Q192 192 152 192 H40 Q0 192 0 152 V40 Q0 0 40 0 Z" fill="#1e2935" />
+  <path d="M134 0 L192 58 L148 58 Q134 58 134 44 Z" fill="#4f7c66" />
+  <polygon points="134,0 134,58 192,58" fill="#131b24" opacity="0.22" />
+  <text x="94" y="122" text-anchor="middle" font-family="Plus Jakarta Sans, Segoe UI, Arial, sans-serif" font-weight="800" font-size="82" letter-spacing="-3" fill="#f3f3ee">QS</text>
 </svg>
