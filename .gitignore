@@ -1,0 +1,22 @@
+# Local user workspace & personal files (NEVER upload to GitHub)
+workspace-storage/
+*.local
+.env
+.env.*
+
+# Dependencies & build artifacts
+frontend/node_modules/
+frontend/dist/
+backend/target/
+backend/src/main/resources/static/
+*.jar
+*.war
+*.class
+*.log
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

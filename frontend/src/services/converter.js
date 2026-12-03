@@ -1,0 +1,1254 @@
+import * as pdfjsLib from 'pdfjs-dist';
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { PDFDocument } from 'pdf-lib';
+import JSZip from 'jszip';
+import mammoth from 'mammoth';
+import {
+  AlignmentType,
+  Document,
+  HeadingLevel,
+  ImageRun,
+  Packer,
+  PageBreak,
+  Paragraph,
+  TextRun
+} from 'docx';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+
+export const QUALITY_PRESETS = {
+  standard: { label: 'Standard (150 DPI)', dpi: 150, pdfScale: 2.0, imgQuality: 0.9, docScale: 1 },
+  high: { label: 'High Print (220 DPI)', dpi: 220, pdfScale: 3.0, imgQuality: 0.96, docScale: 1.25 },
+  ultra: { label: 'Ultra Studio (300 DPI)', dpi: 300, pdfScale: 4.0, imgQuality: 0.99, docScale: 1.5 }
+};
+
+// 1. PDF -> WORD (.docx) with heading, bold/italic detection, and scanned-page image fallback
+export async function convertPdfToWord(pdfBytes, fileName = 'document.pdf', useServer = false, presetKey = 'high') {
+  const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
+  const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
+  const cleanTitle = fileName.replace(/\.pdf$/i, '');
+
+  const structuredPages = [];
+  const allFontSizes = [];
+
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const content = await page.getTextContent();
+    const styles = content.styles || {};
+
+    const linesMap = [];
+    for (const item of content.items) {
+      if (!('str' in item) || !item.str.trim()) continue;
+      const y = Math.round(item.transform[5] / 3) * 3;
+      const x = item.transform[4];
+      const fontSize = Math.max(8, Math.round(Math.hypot(item.transform[0], item.transform[1])));
+      allFontSizes.push(fontSize);
+
+      const fontInfo = styles[item.fontName] || {};
+      const fontFamily = (fontInfo.fontFamily || item.fontName || '').toLowerCase();
+      const isBold = fontFamily.includes('bold') || fontFamily.includes('black') || fontFamily.includes('heavy');
+      const isItalic = fontFamily.includes('italic') || fontFamily.includes('oblique');
+
+      let line = linesMap.find((l) => Math.abs(l.y - y) <= 5);
+      if (!line) {
+        line = { y, maxFontSize: fontSize, spans: [] };
+        linesMap.push(line);
+      }
+      line.maxFontSize = Math.max(line.maxFontSize, fontSize);
+      line.spans.push({ x, text: item.str, fontSize, isBold, isItalic });
+    }
+
+    linesMap.sort((a, b) => b.y - a.y);
+    linesMap.forEach((l) => l.spans.sort((a, b) => a.x - b.x));
+
+    const totalChars = linesMap.reduce((acc, l) => acc + l.spans.map((s) => s.text).join(' ').trim().length, 0);
+    let fallbackImage = null;
+
+    if (totalChars < 15) {
+      // Scanned / image-only PDF page -> embed high-DPI page render so nothing is lost
+      const viewport = page.getViewport({ scale: Math.min(3.0, preset.pdfScale) });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      fallbackImage = {
+        dataUrl: canvas.toDataURL('image/png'),
+        width: canvas.width,
+        height: canvas.height
+      };
+    }
+
+    structuredPages.push({ pageNum: i, lines: linesMap, fallbackImage });
+  }
+
+  // Compute median body font size for accurate Heading 1 / Heading 2 classification
+  allFontSizes.sort((a, b) => a - b);
+  const medianSize = allFontSizes.length ? allFontSizes[Math.floor(allFontSizes.length / 2)] : 12;
+
+  const children = [];
+  const htmlParts = [];
+  children.push(new Paragraph({ text: cleanTitle, heading: HeadingLevel.HEADING_1 }));
+  htmlParts.push(`<h1>${escapeHtml(cleanTitle)}</h1>`);
+
+  for (let pIdx = 0; pIdx < structuredPages.length; pIdx++) {
+    const p = structuredPages[pIdx];
+    if (pIdx > 0) {
+      children.push(new Paragraph({ children: [new PageBreak()] }));
+    }
+
+    if (p.fallbackImage) {
+      const ratio = Math.min(1, 560 / p.fallbackImage.width);
+      const targetW = Math.round(p.fallbackImage.width * ratio);
+      const targetH = Math.round(p.fallbackImage.height * ratio);
+      children.push(
+        new Paragraph({
+          children: [
+            new ImageRun({
+              data: dataUrlToBytes(p.fallbackImage.dataUrl),
+              transformation: { width: targetW, height: targetH },
+              type: 'png'
+            })
+          ]
+        })
+      );
+      htmlParts.push(`<p><img src="${p.fallbackImage.dataUrl}" alt="Page ${p.pageNum}" /></p>`);
+      continue;
+    }
+
+    for (const line of p.lines) {
+      const joined = line.spans.map((s) => s.text).join(' ').replace(/\s+/g, ' ').trim();
+      if (!joined) continue;
+
+      if (line.maxFontSize >= medianSize * 1.45) {
+        children.push(new Paragraph({ text: joined, heading: HeadingLevel.HEADING_1, spacing: { before: 200, after: 100 } }));
+        htmlParts.push(`<h1>${escapeHtml(joined)}</h1>`);
+      } else if (line.maxFontSize >= medianSize * 1.18) {
+        children.push(new Paragraph({ text: joined, heading: HeadingLevel.HEADING_2, spacing: { before: 160, after: 80 } }));
+        htmlParts.push(`<h2>${escapeHtml(joined)}</h2>`);
+      } else {
+        const runs = line.spans.map(
+          (s, idx) =>
+            new TextRun({
+              text: idx === 0 ? s.text : ` ${s.text}`,
+              bold: s.isBold,
+              italics: s.isItalic,
+              size: Math.max(18, Math.min(32, s.fontSize * 2))
+            })
+        );
+        children.push(new Paragraph({ children: runs, spacing: { after: 100 } }));
+        const htmlLine = line.spans
+          .map((s) => {
+            let txt = escapeHtml(s.text);
+            if (s.isBold) txt = `<strong>${txt}</strong>`;
+            if (s.isItalic) txt = `<em>${txt}</em>`;
+            return txt;
+          })
+          .join(' ');
+        htmlParts.push(`<p>${htmlLine}</p>`);
+      }
+    }
+  }
+
+  const docxDoc = new Document({ sections: [{ children }] });
+  const blob = await Packer.toBlob(docxDoc);
+
+  return {
+    blob,
+    docxName: `${cleanTitle}.docx`,
+    htmlPreview: htmlParts.join(''),
+    pageCount: doc.numPages
+  };
+}
+
+// 2. PDF -> IMAGES (High-DPI via Spring Boot PDFBox or PDF.js)
+export async function convertPdfToImages(pdfBytes, format = 'image/png', presetKey = 'high', useServer = false) {
+  const preset = typeof presetKey === 'number'
+    ? { dpi: Math.round(presetKey * 75), pdfScale: presetKey, imgQuality: 0.96 }
+    : (QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high);
+
+  if (useServer && (format === 'image/png' || format === 'image/jpeg')) {
+    try {
+      const fd = new FormData();
+      fd.append('file', new Blob([pdfBytes], { type: 'application/pdf' }), 'document.pdf');
+      fd.append('format', format === 'image/jpeg' ? 'jpeg' : 'png');
+      fd.append('dpi', String(preset.dpi));
+      const res = await fetch('/api/convert/pdf-to-images', { method: 'POST', body: fd });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.pages?.length) {
+          return data.pages.map((p) => ({
+            page: p.page,
+            width: p.width,
+            height: p.height,
+            dpi: data.dpi || preset.dpi,
+            mimeType: format,
+            dataUrl: p.dataUrl
+          }));
+        }
+      }
+    } catch {
+      // Fallback seamlessly to local PDF.js high-DPI canvas rendering
+    }
+  }
+
+  const doc = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
+  const results = [];
+
+  for (let i = 1; i <= doc.numPages; i++) {
+    const page = await doc.getPage(i);
+    const viewport = page.getViewport({ scale: preset.pdfScale });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(viewport.width);
+    canvas.height = Math.round(viewport.height);
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    const dataUrl = canvas.toDataURL(format, preset.imgQuality);
+    results.push({
+      page: i,
+      width: canvas.width,
+      height: canvas.height,
+      dpi: preset.dpi,
+      mimeType: format,
+      dataUrl
+    });
+  }
+
+  return results;
+}
+
+// 3. IMAGES -> PDF (Lossless original PNG/JPEG embedding + Page size, Margin, Orientation)
+export async function convertImagesToPdf(imageItems, pageSize = 'A4', options = {}) {
+  const marginMode = options.marginMode || 'NORMAL';
+  const orientation = options.orientation || 'AUTO';
+  const pdfDoc = await PDFDocument.create();
+
+  for (const item of imageItems) {
+    const img = await loadHtmlImage(item.dataUrl);
+    let embedded;
+
+    if (item.dataUrl.startsWith('data:image/jpeg') || item.dataUrl.startsWith('data:image/jpg')) {
+      embedded = await pdfDoc.embedJpg(dataUrlToBytes(item.dataUrl));
+    } else if (item.dataUrl.startsWith('data:image/png')) {
+      embedded = await pdfDoc.embedPng(dataUrlToBytes(item.dataUrl));
+    } else {
+      const normCanvas = document.createElement('canvas');
+      normCanvas.width = img.width;
+      normCanvas.height = img.height;
+      const nctx = normCanvas.getContext('2d');
+      nctx.imageSmoothingEnabled = true;
+      nctx.imageSmoothingQuality = 'high';
+      nctx.drawImage(img, 0, 0);
+      embedded = await pdfDoc.embedPng(dataUrlToBytes(normCanvas.toDataURL('image/png')));
+    }
+
+    let pageWidth = 595.28;
+    let pageHeight = 841.89;
+    if (pageSize === 'LETTER') {
+      pageWidth = 612;
+      pageHeight = 792;
+    } else if (pageSize === 'FIT') {
+      pageWidth = img.width;
+      pageHeight = img.height;
+    }
+
+    if (pageSize !== 'FIT') {
+      const makeLandscape =
+        orientation === 'LANDSCAPE' || (orientation === 'AUTO' && img.width > img.height);
+      if (makeLandscape) {
+        [pageWidth, pageHeight] = [Math.max(pageWidth, pageHeight), Math.min(pageWidth, pageHeight)];
+      } else {
+        [pageWidth, pageHeight] = [Math.min(pageWidth, pageHeight), Math.max(pageWidth, pageHeight)];
+      }
+    }
+
+    const page = pdfDoc.addPage([pageWidth, pageHeight]);
+    const margin = pageSize === 'FIT' || marginMode === 'NONE' ? 0 : marginMode === 'WIDE' ? 44 : 24;
+    const availW = pageWidth - margin * 2;
+    const availH = pageHeight - margin * 2;
+    const ratio = Math.min(availW / img.width, availH / img.height);
+    const drawW = img.width * ratio;
+    const drawH = img.height * ratio;
+
+    page.drawImage(embedded, {
+      x: (pageWidth - drawW) / 2,
+      y: (pageHeight - drawH) / 2,
+      width: drawW,
+      height: drawH
+    });
+  }
+
+  return pdfDoc.save();
+}
+
+// 4. WORD (.docx / HTML / MD) -> HIGH-RES IMAGES & PDF (tables, formatting, page numbers)
+export async function parseDocxToHtml(arrayBuffer) {
+  const res = await mammoth.convertToHtml({ arrayBuffer });
+  return res.value || '<p></p>';
+}
+
+export async function renderHtmlToPageImages(html, format = 'image/png', presetKey = 'high') {
+  const preset = QUALITY_PRESETS[presetKey] || QUALITY_PRESETS.high;
+  const scale = preset.docScale || 1.25;
+  const pageWidth = Math.round(1120 * scale);
+  const pageHeight = Math.round(1584 * scale);
+  const marginX = Math.round(92 * scale);
+  const marginY = Math.round(96 * scale);
+  const maxContentWidth = pageWidth - marginX * 2;
+
+  const container = document.createElement('div');
+  container.innerHTML = html;
+
+  const blocks = extractRenderBlocks(container);
+  const rawCanvases = [];
+
+  let canvas = createPaperCanvas(pageWidth, pageHeight);
+  let ctx = canvas.getContext('2d');
+  let cursorY = marginY;
+
+  const pushPage = () => {
+    rawCanvases.push(canvas);
+    canvas = createPaperCanvas(pageWidth, pageHeight);
+    ctx = canvas.getContext('2d');
+    cursorY = marginY;
+  };
+
+  for (const block of blocks) {
+    if (block.type === 'image') {
+      try {
+        const img = await loadHtmlImage(block.src);
+        const fit = Math.min(1, maxContentWidth / img.width, (pageHeight - marginY * 2) / img.height);
+        const w = img.width * fit;
+        const h = img.height * fit;
+        if (cursorY + h > pageHeight - marginY) pushPage();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, marginX, cursorY, w, h);
+        cursorY += h + Math.round(18 * scale);
+      } catch {
+        // Ignore broken image
+      }
+      continue;
+    }
+
+    if (block.type === 'table') {
+      const colCount = Math.max(1, ...block.rows.map((r) => r.cells.length));
+      const colW = maxContentWidth / colCount;
+      const rowH = Math.round(42 * scale);
+      const cellFont = `500 ${Math.round(16 * scale)}px "Plus Jakarta Sans", sans-serif`;
+
+      for (const row of block.rows) {
+        if (cursorY + rowH > pageHeight - marginY) pushPage();
+        row.cells.forEach((cellText, cIdx) => {
+          const x = marginX + cIdx * colW;
+          if (row.isHeader) {
+            ctx.fillStyle = '#f1f5f9';
+            ctx.fillRect(x, cursorY - Math.round(28 * scale), colW, rowH);
+          }
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.lineWidth = Math.max(1, scale);
+          ctx.strokeRect(x, cursorY - Math.round(28 * scale), colW, rowH);
+          ctx.font = row.isHeader
+            ? `700 ${Math.round(16 * scale)}px "Plus Jakarta Sans", sans-serif`
+            : cellFont;
+          ctx.fillStyle = '#111827';
+          const clipped = cellText.length > 36 ? `${cellText.slice(0, 34)}…` : cellText;
+          ctx.fillText(clipped, x + Math.round(10 * scale), cursorY - Math.round(2 * scale));
+        });
+        cursorY += rowH;
+      }
+      cursorY += Math.round(16 * scale);
+      continue;
+    }
+
+    const basePx =
+      block.type === 'h1' ? 34 : block.type === 'h2' ? 25 : block.type === 'h3' ? 20 : block.type === 'code' ? 16 : 19;
+    const px = Math.round(basePx * scale);
+    const weight = block.type.startsWith('h') ? '700' : block.bold ? '700' : '400';
+    const fontFamily = block.type === 'code' ? '"JetBrains Mono", monospace' : '"Plus Jakarta Sans", sans-serif';
+    const fontSpec = `${weight} ${px}px ${fontFamily}`;
+    const lineHeight = Math.round(px * 1.45);
+    const indent = Math.round((block.indent || 0) * scale);
+
+    ctx.font = fontSpec;
+    const wrappedLines = wrapText(ctx, block.text, maxContentWidth - indent);
+
+    for (const line of wrappedLines) {
+      if (cursorY + lineHeight > pageHeight - marginY) {
+        pushPage();
+        ctx.font = fontSpec;
+      }
+
+      if (block.type === 'quote') {
+        ctx.fillStyle = '#3b638f';
+        ctx.fillRect(marginX, cursorY - Math.round(18 * scale), Math.round(4 * scale), lineHeight - Math.round(4 * scale));
+        ctx.fillStyle = '#475569';
+      } else if (block.type === 'code') {
+        ctx.fillStyle = '#f1f5f9';
+        ctx.fillRect(marginX - Math.round(8 * scale), cursorY - Math.round(20 * scale), maxContentWidth + Math.round(16 * scale), lineHeight);
+        ctx.fillStyle = '#0f172a';
+      } else {
+        ctx.fillStyle = block.type.startsWith('h') ? '#0f172a' : '#1f2937';
+      }
+
+      ctx.fillText(line, marginX + indent, cursorY);
+      cursorY += lineHeight;
+    }
+    cursorY += Math.round((block.type.startsWith('h') ? 14 : 9) * scale);
+  }
+
+  rawCanvases.push(canvas);
+
+  // Add subtle page footer numbers and serialize at requested quality
+  const total = rawCanvases.length;
+  return rawCanvases.map((c, idx) => {
+    const cctx = c.getContext('2d');
+    cctx.font = `500 ${Math.round(14 * scale)}px "Plus Jakarta Sans", sans-serif`;
+    cctx.fillStyle = '#94a3b8';
+    const label = `Page ${idx + 1} of ${total}`;
+    const w = cctx.measureText(label).width;
+    cctx.fillText(label, pageWidth - marginX - w, pageHeight - Math.round(42 * scale));
+
+    return {
+      page: idx + 1,
+      width: pageWidth,
+      height: pageHeight,
+      dpi: preset.dpi,
+      mimeType: format,
+      dataUrl: c.toDataURL(format, preset.imgQuality)
+    };
+  });
+}
+
+export async function convertHtmlToPdf(html, presetKey = 'high') {
+  const pageImages = await renderHtmlToPageImages(html, 'image/png', presetKey);
+  return convertImagesToPdf(pageImages, 'A4', { marginMode: 'NONE' });
+}
+
+// 5. IMAGE -> HIGH-QUALITY FORMAT / UPSCALE & WORD (.docx)
+export async function convertImageFormat(dataUrl, targetMime = 'image/png', quality = 0.96, scaleMultiplier = 1) {
+  const img = await loadHtmlImage(dataUrl);
+  const canvas = drawScaledCanvas(img, Math.max(1, Math.round(img.width * scaleMultiplier)), Math.max(1, Math.round(img.height * scaleMultiplier)), targetMime);
+  return {
+    dataUrl: canvas.toDataURL(targetMime, quality),
+    width: canvas.width,
+    height: canvas.height,
+    mimeType: targetMime
+  };
+}
+
+// 5B. IMAGE RESIZE + REDUCE KB + INCREASE KB + EXTRA FORMATS (PNG / JPG / WebP / BMP / ICO)
+export async function resizeAndAdjustImageKb(dataUrl, options = {}) {
+  const img = await loadHtmlImage(dataUrl);
+  let targetW = Math.max(1, Math.round(Number(options.width) || img.width));
+  let targetH = Math.max(1, Math.round(Number(options.height) || img.height));
+  const targetMime = options.targetMime || 'image/jpeg';
+  const kbMode = options.kbMode || 'auto'; // 'auto' | 'reduce' | 'increase'
+  const targetKb = Math.max(5, Number(options.targetKb) || 100);
+  const targetBytes = Math.round(targetKb * 1024);
+  const baseQuality = options.quality ?? 0.95;
+
+  const encodeCanvas = async (w, h, q) => {
+    const c = drawScaledCanvas(img, w, h, targetMime);
+    if (targetMime === 'image/bmp') {
+      const bmpBlob = canvasToBmpBlob(c);
+      return { blob: bmpBlob, width: w, height: h };
+    }
+    if (targetMime === 'image/x-icon') {
+      const icoW = Math.min(256, w);
+      const icoH = Math.min(256, h);
+      const ic = drawScaledCanvas(img, icoW, icoH, 'image/png');
+      const pngBlob = await canvasToBlobAsync(ic, 'image/png', 1);
+      const icoBlob = await pngBlobToIcoBlob(pngBlob, icoW, icoH);
+      return { blob: icoBlob, width: icoW, height: icoH };
+    }
+    const blob = await canvasToBlobAsync(c, targetMime, q);
+    return { blob, width: w, height: h };
+  };
+
+  let result = await encodeCanvas(targetW, targetH, baseQuality);
+
+  if (kbMode === 'reduce') {
+    if (result.blob.size > targetBytes && (targetMime === 'image/jpeg' || targetMime === 'image/webp')) {
+      let lo = 0.04;
+      let hi = 0.98;
+      let best = null;
+      for (let i = 0; i < 10; i++) {
+        const mid = (lo + hi) / 2;
+        const attempt = await encodeCanvas(targetW, targetH, mid);
+        if (attempt.blob.size <= targetBytes) {
+          best = attempt;
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      result = best || (await encodeCanvas(targetW, targetH, 0.04));
+    }
+
+    // If still above targetBytes (e.g. PNG/BMP or very tight KB target), step dimensions down cleanly
+    let stepW = targetW;
+    let stepH = targetH;
+    let guard = 0;
+    while (result.blob.size > targetBytes && guard < 10 && stepW > 32 && stepH > 32) {
+      stepW = Math.max(24, Math.round(stepW * 0.84));
+      stepH = Math.max(24, Math.round(stepH * 0.84));
+      result = await encodeCanvas(stepW, stepH, targetMime === 'image/jpeg' || targetMime === 'image/webp' ? 0.55 : 1);
+      guard++;
+    }
+  } else if (kbMode === 'increase') {
+    result = await encodeCanvas(targetW, targetH, 1.0);
+    if (result.blob.size < targetBytes) {
+      const paddedBlob = await padImageToTargetBytes(result.blob, targetMime, targetBytes);
+      result = { ...result, blob: paddedBlob };
+    }
+  }
+
+  const finalDataUrl =
+    targetMime === 'image/bmp' || targetMime === 'image/x-icon'
+      ? await blobToDataUrl(result.blob)
+      : await blobToDataUrl(result.blob);
+
+  const ext =
+    targetMime === 'image/jpeg'
+      ? 'jpg'
+      : targetMime === 'image/webp'
+        ? 'webp'
+        : targetMime === 'image/bmp'
+          ? 'bmp'
+          : targetMime === 'image/x-icon'
+            ? 'ico'
+            : 'png';
+
+  return {
+    blob: result.blob,
+    dataUrl: finalDataUrl,
+    width: result.width,
+    height: result.height,
+    mimeType: targetMime,
+    bytesLength: result.blob.size,
+    ext
+  };
+}
+
+export async function convertImageToWord(dataUrl, fileName = 'image.png') {
+  const img = await loadHtmlImage(dataUrl);
+  const canvas = document.createElement('canvas');
+  canvas.width = img.width;
+  canvas.height = img.height;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0);
+  const pngBytes = dataUrlToBytes(canvas.toDataURL('image/png'));
+
+  const maxDocWidth = 580;
+  const ratio = Math.min(1, maxDocWidth / img.width);
+  const targetW = Math.round(img.width * ratio);
+  const targetH = Math.round(img.height * ratio);
+  const cleanName = fileName.replace(/\.[^.]+$/, '');
+
+  const doc = new Document({
+    sections: [
+      {
+        children: [
+          new Paragraph({
+            text: cleanName,
+            heading: HeadingLevel.HEADING_1,
+            alignment: AlignmentType.LEFT
+          }),
+          new Paragraph({
+            children: [
+              new ImageRun({
+                data: pngBytes,
+                transformation: { width: targetW, height: targetH },
+                type: 'png'
+              })
+            ]
+          })
+        ]
+      }
+    ]
+  });
+
+  return Packer.toBlob(doc);
+}
+
+// 5C. PDF SIZE REDUCER / TARGET KB ADJUSTMENT
+export async function resizeAndAdjustPdfKb(pdfBytes, options = {}) {
+  const kbMode = options.kbMode || 'auto'; // 'auto' | 'reduce' | 'increase'
+  const targetKb = Math.max(5, Number(options.targetKb) || 100);
+  const targetBytes = Math.round(targetKb * 1024);
+
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const pageCount = srcDoc.getPageCount();
+  const optBytes = await srcDoc.save({
+    useObjectStreams: true,
+    addDefaultPage: false,
+    updateFieldAppearances: false
+  });
+  const bestLossless = optBytes.length <= pdfBytes.length ? optBytes : pdfBytes;
+
+  if (kbMode === 'auto') {
+    return {
+      bytes: bestLossless,
+      blob: new Blob([bestLossless], { type: 'application/pdf' }),
+      bytesLength: bestLossless.length,
+      pageCount,
+      method: 'Lossless optimization'
+    };
+  }
+
+  if (kbMode === 'increase') {
+    if (pdfBytes.length >= targetBytes) {
+      return {
+        bytes: pdfBytes,
+        blob: new Blob([pdfBytes], { type: 'application/pdf' }),
+        bytesLength: pdfBytes.length,
+        pageCount,
+        method: 'Already at or above target KB'
+      };
+    }
+    const baseDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+    const uncompressed = await baseDoc.save({
+      useObjectStreams: false,
+      addDefaultPage: false,
+      updateFieldAppearances: false
+    });
+    const deficit = targetBytes - uncompressed.length;
+    if (deficit > 24) {
+      const padBytes = new Uint8Array(deficit).fill(0x20);
+      baseDoc.context.register(baseDoc.context.stream(padBytes));
+    }
+    const paddedBytes = await baseDoc.save({
+      useObjectStreams: false,
+      addDefaultPage: false,
+      updateFieldAppearances: false
+    });
+    return {
+      bytes: paddedBytes,
+      blob: new Blob([paddedBytes], { type: 'application/pdf' }),
+      bytesLength: paddedBytes.length,
+      pageCount,
+      method: 'Target KB padded'
+    };
+  }
+
+  // kbMode === 'reduce'
+  if (bestLossless.length <= targetBytes) {
+    return {
+      bytes: bestLossless,
+      blob: new Blob([bestLossless], { type: 'application/pdf' }),
+      bytesLength: bestLossless.length,
+      pageCount,
+      method: 'Lossless optimization'
+    };
+  }
+
+  const pdfJsDoc = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
+  const basePages = [];
+  for (let i = 1; i <= pdfJsDoc.numPages; i++) {
+    const page = await pdfJsDoc.getPage(i);
+    const ptViewport = page.getViewport({ scale: 1 });
+    basePages.push({ page, ptWidth: ptViewport.width, ptHeight: ptViewport.height });
+  }
+
+  const renderCompressedPdf = async (renderScale, jpegQuality) => {
+    const outDoc = await PDFDocument.create();
+    for (const item of basePages) {
+      const viewport = item.page.getViewport({ scale: renderScale });
+      const canvas = createPaperCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height)));
+      const ctx = canvas.getContext('2d');
+      await item.page.render({ canvasContext: ctx, viewport }).promise;
+      const jpgBlob = await canvasToBlobAsync(canvas, 'image/jpeg', jpegQuality);
+      const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+      const embedded = await outDoc.embedJpg(jpgBytes);
+      const outPage = outDoc.addPage([item.ptWidth, item.ptHeight]);
+      outPage.drawImage(embedded, { x: 0, y: 0, width: item.ptWidth, height: item.ptHeight });
+    }
+    return outDoc.save({ useObjectStreams: true, addDefaultPage: false });
+  };
+
+  let smallest = bestLossless;
+  let matched = null;
+  const scales = [1.4, 1.12, 0.9, 0.72, 0.56, 0.44];
+
+  for (const sc of scales) {
+    const hiBytes = await renderCompressedPdf(sc, 0.84);
+    if (hiBytes.length < smallest.length) smallest = hiBytes;
+    if (hiBytes.length <= targetBytes) {
+      matched = hiBytes;
+      break;
+    }
+
+    const loBytes = await renderCompressedPdf(sc, 0.14);
+    if (loBytes.length < smallest.length) smallest = loBytes;
+    if (loBytes.length <= targetBytes) {
+      // Binary search JPEG quality at this scale for crispest readable output under targetBytes
+      let lo = 0.14;
+      let hi = 0.84;
+      let bestAtScale = loBytes;
+      for (let step = 0; step < 4; step++) {
+        const mid = (lo + hi) / 2;
+        const midBytes = await renderCompressedPdf(sc, mid);
+        if (midBytes.length <= targetBytes) {
+          bestAtScale = midBytes;
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      matched = bestAtScale;
+      break;
+    }
+  }
+
+  const finalBytes = matched || smallest;
+  return {
+    bytes: finalBytes,
+    blob: new Blob([finalBytes], { type: 'application/pdf' }),
+    bytesLength: finalBytes.length,
+    pageCount,
+    method: finalBytes === bestLossless ? 'Lossless optimization' : 'Page-compressed PDF'
+  };
+}
+
+// 5D. WORD (.docx) SIZE REDUCER / TARGET KB ADJUSTMENT
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+export async function resizeAndAdjustWordKb(docxBuffer, options = {}) {
+  const kbMode = options.kbMode || 'auto'; // 'auto' | 'reduce' | 'increase'
+  const targetKb = Math.max(5, Number(options.targetKb) || 100);
+  const targetBytes = Math.round(targetKb * 1024);
+  const origBlob = new Blob([docxBuffer], { type: DOCX_MIME });
+
+  if (kbMode === 'increase') {
+    if (origBlob.size >= targetBytes) {
+      return { blob: origBlob, bytesLength: origBlob.size, method: 'Already at or above target KB' };
+    }
+    const zip = await JSZip.loadAsync(docxBuffer);
+    const storedBlob = await zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'STORE' });
+    const deficit = targetBytes - storedBlob.size;
+    if (deficit > 160) {
+      const padLen = Math.max(16, deficit - 180);
+      const padXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><qsMeta><!--${' '.repeat(padLen)}--></qsMeta>`;
+      zip.file('customXml/quietsuite-padding.xml', padXml, { compression: 'STORE' });
+      const ctFile = zip.file('[Content_Types].xml');
+      if (ctFile) {
+        const ctXml = await ctFile.async('string');
+        if (!/Extension=["']xml["']/i.test(ctXml) && !/quietsuite-padding\.xml/i.test(ctXml)) {
+          zip.file(
+            '[Content_Types].xml',
+            ctXml.replace('</Types>', '<Override PartName="/customXml/quietsuite-padding.xml" ContentType="application/xml"/></Types>')
+          );
+        }
+      }
+    }
+    const finalBlob = await zip.generateAsync({ type: 'blob', mimeType: DOCX_MIME, compression: 'STORE' });
+    return { blob: finalBlob, bytesLength: finalBlob.size, method: 'Target KB padded' };
+  }
+
+  const baseZip = await JSZip.loadAsync(docxBuffer);
+  const losslessBlob = await baseZip.generateAsync({
+    type: 'blob',
+    mimeType: DOCX_MIME,
+    compression: 'DEFLATE',
+    compressionOptions: { level: 9 }
+  });
+  const bestLossless = losslessBlob.size <= origBlob.size ? losslessBlob : origBlob;
+
+  if (kbMode === 'auto' || bestLossless.size <= targetBytes) {
+    return { blob: bestLossless, bytesLength: bestLossless.size, method: 'Lossless ZIP compression' };
+  }
+
+  // Decode embedded word/media images once so multi-pass compression is fast
+  const mediaEntries = [];
+  const candidates = baseZip.file(/^word\/media\/.+\.(png|jpe?g|webp|bmp|gif)$/i);
+  for (const entry of candidates) {
+    try {
+      const extMatch = entry.name.match(/\.([^.]+)$/i);
+      const ext = (extMatch?.[1] || '').toLowerCase();
+      const rawBytes = await entry.async('uint8array');
+      const mime =
+        ext === 'jpg' || ext === 'jpeg'
+          ? 'image/jpeg'
+          : ext === 'webp'
+            ? 'image/webp'
+            : ext === 'bmp'
+              ? 'image/bmp'
+              : ext === 'gif'
+                ? 'image/gif'
+                : 'image/png';
+      const dataUrl = await blobToDataUrl(new Blob([rawBytes], { type: mime }));
+      const img = await loadHtmlImage(dataUrl);
+      mediaEntries.push({ name: entry.name, ext, mime, origSize: rawBytes.length, img });
+    } catch {
+      // Skip non-decodable embedded media cleanly
+    }
+  }
+
+  if (mediaEntries.length === 0) {
+    return { blob: bestLossless, bytesLength: bestLossless.size, method: 'Lossless ZIP compression' };
+  }
+
+  const passes = [
+    { scale: 0.9, q: 0.85, convertToJpg: false },
+    { scale: 0.82, q: 0.75, convertToJpg: true },
+    { scale: 0.65, q: 0.58, convertToJpg: true },
+    { scale: 0.48, q: 0.4, convertToJpg: true },
+    { scale: 0.34, q: 0.26, convertToJpg: true },
+    { scale: 0.22, q: 0.16, convertToJpg: true }
+  ];
+
+  let smallest = bestLossless;
+  for (const pass of passes) {
+    const passZip = await JSZip.loadAsync(docxBuffer);
+    const renamedTargets = [];
+
+    for (const m of mediaEntries) {
+      const nextW = Math.max(24, Math.round(m.img.width * pass.scale));
+      const nextH = Math.max(24, Math.round(m.img.height * pass.scale));
+      const useJpg = m.ext === 'jpg' || m.ext === 'jpeg' || pass.convertToJpg;
+      const outMime = useJpg ? 'image/jpeg' : 'image/png';
+      const canvas = drawScaledCanvas(m.img, nextW, nextH, outMime);
+      const encodedBlob = await canvasToBlobAsync(canvas, outMime, pass.q);
+      if (!encodedBlob || encodedBlob.size >= m.origSize) continue;
+
+      const encodedBytes = new Uint8Array(await encodedBlob.arrayBuffer());
+      if (useJpg && m.ext !== 'jpg' && m.ext !== 'jpeg') {
+        const nextName = m.name.replace(/\.[^.]+$/, '.jpg');
+        passZip.remove(m.name);
+        passZip.file(nextName, encodedBytes);
+        renamedTargets.push({
+          oldRel: m.name.replace(/^word\//i, ''),
+          newRel: nextName.replace(/^word\//i, '')
+        });
+      } else {
+        passZip.file(m.name, encodedBytes);
+      }
+    }
+
+    if (renamedTargets.length > 0) {
+      const relFiles = passZip.file(/\.rels$/i);
+      for (const rf of relFiles) {
+        let relXml = await rf.async('string');
+        let changed = false;
+        for (const rep of renamedTargets) {
+          if (relXml.includes(rep.oldRel)) {
+            relXml = relXml.split(rep.oldRel).join(rep.newRel);
+            changed = true;
+          }
+        }
+        if (changed) passZip.file(rf.name, relXml);
+      }
+
+      const ctFile = passZip.file('[Content_Types].xml');
+      if (ctFile) {
+        const ctXml = await ctFile.async('string');
+        if (!/Extension=["']jpg["']/i.test(ctXml)) {
+          passZip.file(
+            '[Content_Types].xml',
+            ctXml.replace('</Types>', '<Default Extension="jpg" ContentType="image/jpeg"/></Types>')
+          );
+        }
+      }
+    }
+
+    const attemptBlob = await passZip.generateAsync({
+      type: 'blob',
+      mimeType: DOCX_MIME,
+      compression: 'DEFLATE',
+      compressionOptions: { level: 9 }
+    });
+    if (attemptBlob.size < smallest.size) smallest = attemptBlob;
+    if (attemptBlob.size <= targetBytes) {
+      return { blob: attemptBlob, bytesLength: attemptBlob.size, method: 'Media & ZIP compressed' };
+    }
+  }
+
+  return {
+    blob: smallest,
+    bytesLength: smallest.size,
+    method: smallest === bestLossless ? 'Lossless ZIP compression' : 'Media & ZIP compressed'
+  };
+}
+
+// 6. Lightweight dependency-free ZIP archive builder for multi-page batch downloads
+export async function buildZipFromBlobs(entries) {
+  const fileRecords = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = new TextEncoder().encode(entry.name);
+    const data = new Uint8Array(await entry.blob.arrayBuffer());
+    const crc = crc32(data);
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0x0800, true); // UTF-8
+    lv.setUint16(8, 0, true); // Store (uncompressed, lossless)
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    fileRecords.push({ nameBytes, data, crc, offset, localHeader });
+    offset += localHeader.length + data.length;
+  }
+
+  const centralParts = [];
+  let centralSize = 0;
+  for (const rec of fileRecords) {
+    const cd = new Uint8Array(46 + rec.nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, rec.crc, true);
+    cv.setUint32(20, rec.data.length, true);
+    cv.setUint32(24, rec.data.length, true);
+    cv.setUint16(28, rec.nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, rec.offset, true);
+    cd.set(rec.nameBytes, 46);
+    centralParts.push(cd);
+    centralSize += cd.length;
+  }
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, fileRecords.length, true);
+  ev.setUint16(10, fileRecords.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  const chunks = [];
+  fileRecords.forEach((rec) => {
+    chunks.push(rec.localHeader, rec.data);
+  });
+  centralParts.forEach((cd) => chunks.push(cd));
+  chunks.push(eocd);
+
+  return new Blob(chunks, { type: 'application/zip' });
+}
+
+// --- Helpers ---
+
+function createPaperCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+  return c;
+}
+
+function extractRenderBlocks(root) {
+  const blocks = [];
+  const walk = (node) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const tag = node.tagName.toUpperCase();
+    if (tag === 'IMG' && node.getAttribute('src')) {
+      blocks.push({ type: 'image', src: node.getAttribute('src') });
+      return;
+    }
+    if (tag === 'TABLE') {
+      const rows = Array.from(node.querySelectorAll('tr')).map((tr) => ({
+        isHeader: tr.querySelectorAll('th').length > 0,
+        cells: Array.from(tr.querySelectorAll('th,td')).map((c) => c.textContent?.trim() || '')
+      }));
+      if (rows.length) blocks.push({ type: 'table', rows });
+      return;
+    }
+    if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
+      const txt = node.textContent?.trim();
+      if (txt) blocks.push({ type: tag.toLowerCase(), text: txt });
+      return;
+    }
+    if (tag === 'BLOCKQUOTE') {
+      const txt = node.textContent?.trim();
+      if (txt) blocks.push({ type: 'quote', text: txt, indent: 18 });
+      return;
+    }
+    if (tag === 'PRE') {
+      const txt = node.textContent?.trim();
+      if (txt) blocks.push({ type: 'code', text: txt, indent: 8 });
+      return;
+    }
+    if (tag === 'LI') {
+      const isTask = node.getAttribute('data-type') === 'taskItem';
+      const checked = node.getAttribute('data-checked') === 'true';
+      const prefix = isTask ? (checked ? '[✓] ' : '[ ] ') : '• ';
+      const txt = node.textContent?.trim();
+      if (txt) blocks.push({ type: 'p', text: `${prefix}${txt}`, indent: 18 });
+      return;
+    }
+    if (tag === 'P') {
+      const imgs = node.querySelectorAll('img');
+      imgs.forEach((im) => blocks.push({ type: 'image', src: im.getAttribute('src') }));
+      const txt = node.textContent?.trim();
+      const bold = node.children.length === 1 && node.children[0].tagName === 'STRONG';
+      if (txt) blocks.push({ type: 'p', text: txt, bold });
+      return;
+    }
+    Array.from(node.children).forEach(walk);
+  };
+  Array.from(root.children).forEach(walk);
+  if (blocks.length === 0 && root.textContent?.trim()) {
+    blocks.push({ type: 'p', text: root.textContent.trim() });
+  }
+  return blocks;
+}
+
+function wrapText(ctx, text, maxWidth) {
+  const paragraphs = String(text).split('\n');
+  const lines = [];
+  for (const para of paragraphs) {
+    const words = para.split(/\s+/);
+    let current = '';
+    for (const word of words) {
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width > maxWidth && current) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = test;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines.length ? lines : [' '];
+}
+
+function loadHtmlImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+function dataUrlToBytes(dataUrl) {
+  const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const bin = atob(base64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function escapeHtml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function drawScaledCanvas(img, w, h, targetMime) {
+  // Multi-step downsampling yields noticeably sharper edges when reducing > 2x
+  let curW = img.width;
+  let curH = img.height;
+  let src = img;
+  while (curW * 0.5 > w && curH * 0.5 > h) {
+    const stepC = document.createElement('canvas');
+    curW = Math.max(w, Math.round(curW * 0.5));
+    curH = Math.max(h, Math.round(curH * 0.5));
+    stepC.width = curW;
+    stepC.height = curH;
+    const sctx = stepC.getContext('2d');
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(src, 0, 0, curW, curH);
+    src = stepC;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  if (targetMime === 'image/jpeg' || targetMime === 'image/bmp') {
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+  }
+  ctx.drawImage(src, 0, 0, w, h);
+  return canvas;
+}
+
+function canvasToBlobAsync(canvas, mimeType, quality) {
+  return new Promise((resolve) => {
+    canvas.toBlob((blob) => resolve(blob), mimeType, quality);
+  });
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+function canvasToBmpBlob(canvas) {
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d');
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const rowSize = Math.floor((24 * w + 31) / 32) * 4;
+  const pixelBytes = rowSize * h;
+  const fileSize = 54 + pixelBytes;
+  const buf = new ArrayBuffer(fileSize);
+  const view = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+
+  // BITMAPFILEHEADER
+  view.setUint8(0, 0x42);
+  view.setUint8(1, 0x4d);
+  view.setUint32(2, fileSize, true);
+  view.setUint32(10, 54, true);
+
+  // BITMAPINFOHEADER
+  view.setUint32(14, 40, true);
+  view.setInt32(18, w, true);
+  view.setInt32(22, h, true);
+  view.setUint16(26, 1, true);
+  view.setUint16(28, 24, true);
+  view.setUint32(34, pixelBytes, true);
+
+  for (let y = 0; y < h; y++) {
+    const srcRow = h - 1 - y;
+    const dstOffset = 54 + y * rowSize;
+    for (let x = 0; x < w; x++) {
+      const si = (srcRow * w + x) * 4;
+      const di = dstOffset + x * 3;
+      u8[di] = rgba[si + 2];     // B
+      u8[di + 1] = rgba[si + 1]; // G
+      u8[di + 2] = rgba[si];     // R
+    }
+  }
+  return new Blob([buf], { type: 'image/bmp' });
+}
+
+async function pngBlobToIcoBlob(pngBlob, w, h) {
+  const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+  const header = new Uint8Array(22);
+  const dv = new DataView(header.buffer);
+  dv.setUint16(0, 0, true);
+  dv.setUint16(2, 1, true); // ICO type
+  dv.setUint16(4, 1, true); // 1 image
+  header[6] = w >= 256 ? 0 : w;
+  header[7] = h >= 256 ? 0 : h;
+  header[8] = 0;
+  header[9] = 0;
+  dv.setUint16(10, 1, true);
+  dv.setUint16(12, 32, true);
+  dv.setUint32(14, pngBytes.length, true);
+  dv.setUint32(18, 22, true);
+  return new Blob([header, pngBytes], { type: 'image/x-icon' });
+}
+
+async function padImageToTargetBytes(blob, mimeType, targetBytes) {
+  const raw = new Uint8Array(await blob.arrayBuffer());
+  const deficit = targetBytes - raw.length;
+  if (deficit <= 0) return blob;
+
+  // 1. JPEG: insert spec-compliant COM (0xFF 0xFE) segments right after SOI (0xFF 0xD8)
+  if (mimeType === 'image/jpeg' && raw[0] === 0xff && raw[1] === 0xd8) {
+    const segments = [];
+    let remaining = deficit;
+    while (remaining > 0) {
+      const payloadLen = Math.min(65500, Math.max(1, remaining - 4));
+      const seg = new Uint8Array(4 + payloadLen);
+      seg[0] = 0xff;
+      seg[1] = 0xfe;
+      const segLenField = payloadLen + 2;
+      seg[2] = (segLenField >> 8) & 0xff;
+      seg[3] = segLenField & 0xff;
+      seg.fill(0x20, 4); // spaces
+      segments.push(seg);
+      remaining -= seg.length;
+    }
+    return new Blob([raw.slice(0, 2), ...segments, raw.slice(2)], { type: 'image/jpeg' });
+  }
+
+  // 2. PNG: insert spec-compliant tEXt chunk right before IEND (last 12 bytes)
+  if (mimeType === 'image/png' && raw.length > 20) {
+    const iendStart = raw.length - 12;
+    const key = new TextEncoder().encode('Comment\0');
+    const dataLen = key.length + Math.max(0, deficit - 12 - key.length);
+    const chunk = new Uint8Array(12 + dataLen);
+    const dv = new DataView(chunk.buffer);
+    dv.setUint32(0, dataLen, false);
+    chunk.set([0x74, 0x45, 0x58, 0x74], 4); // 'tEXt'
+    chunk.set(key, 8);
+    chunk.fill(0x20, 8 + key.length, 8 + dataLen);
+    const crc = crc32(chunk.subarray(4, 8 + dataLen));
+    dv.setUint32(8 + dataLen, crc, false);
+    return new Blob([raw.slice(0, iendStart), chunk, raw.slice(iendStart)], { type: 'image/png' });
+  }
+
+  // 3. WebP (RIFF): append valid RIFF JUNK chunk and update RIFF header size
+  if (mimeType === 'image/webp' && raw.length > 12 && raw[0] === 0x52 && raw[1] === 0x49) {
+    const payloadLen = Math.max(0, deficit - 8 + ((deficit - 8) % 2));
+    const junk = new Uint8Array(8 + payloadLen);
+    junk.set([0x4a, 0x55, 0x4e, 0x4b], 0); // 'JUNK'
+    new DataView(junk.buffer).setUint32(4, payloadLen, true);
+    const combined = new Uint8Array(raw.length + junk.length);
+    combined.set(raw, 0);
+    combined.set(junk, raw.length);
+    new DataView(combined.buffer).setUint32(4, combined.length - 8, true);
+    return new Blob([combined], { type: 'image/webp' });
+  }
+
+  // Fallback for BMP/ICO
+  const pad = new Uint8Array(deficit);
+  return new Blob([raw, pad], { type: mimeType });
+}

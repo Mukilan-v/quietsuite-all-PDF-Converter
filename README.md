@@ -1,0 +1,24 @@
+# QuietSuite.all
+
+**QuietSuite.all** is a 100% offline-ready all-in-one **PDF Studio, Image Lab, Doc Writer, and Universal Format Converter** PWA built with **React, HTML5, CSS3, JavaScript, and optional Java Spring Boot REST API**.
+
+## Host Free on GitHub Pages (Works Offline on Android & iPhone)
+1. Create a new repository on GitHub (for example `quietsuite-all`).
+2. Upload/push this project folder (personal `workspace-storage/`, `node_modules/`, `dist/`, and `target/` are automatically excluded by `.gitignore`).
+3. In your GitHub repository, open **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
+4. Once `.github/workflows/deploy-pages.yml` finishes, open your `https://<your-username>.github.io/<repo-name>/` link on your phone and tap **Install / Add to Home Screen** — all tools precache automatically for 100% offline use.
+
+## Run Locally on Windows
+1. Double-click **`start-quietsuite.bat`**.
+2. Your browser will open **`http://127.0.0.1:8085`** (keep the terminal window open while using the local Java server, or click **Install** in the top bar).
+
+## Features
+- **PDF Studio:** Annotate text, freehand sign, highlight, redact, rotate/reorder/delete pages, merge PDFs, and export to PDF, Word (`.docx`), or PNG.
+- **Image Lab:** Draw, stamp text & shapes, crop, rotate/flip, resize `W × H`, reduce or increase KB size, apply color filters, and export PNG/JPG/WebP/BMP/ICO/PDF/DOCX.
+- **Doc Writer:** Rich text editor with tables, checklists, templates, Markdown/DOCX import, and `.docx` / `.pdf` / `.png` / `.html` export.
+- **Format Converter:** High-DPI (up to 300 DPI) PDF ↔ Word ↔ Image conversion, batch `.zip` download, and automatic browser storage (`Recent Browser Files`).
+- **6 Color Modes:** Daylight Paper, Warm Sandstone, Calm Sage, Nordic Slate, Matte Charcoal, Midnight Navy.
+
+## Dev Mode (Optional)
+- Backend (`backend/`): `./mvnw spring-boot:run` (or `.\mvnw.cmd spring-boot:run` on Windows)
+- Frontend (`frontend/`): `npm run dev` (proxies `/api` to `:8085`)
