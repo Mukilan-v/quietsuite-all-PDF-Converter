@@ -4,6 +4,13 @@
 
 **QuietSuite.all** is a 100% offline-ready all-in-one **PDF Studio, Image Lab, Doc Writer, and Universal Format Converter** PWA built with **React, HTML5, CSS3, JavaScript, and optional Java Spring Boot REST API**.
 
+## Screenshots
+**Workspace Overview**
+![Workspace Overview](docs/screenshots/workspace-overview.jpg)
+
+**High-Quality Format Converter & Size Reducers**
+![Format Converter](docs/screenshots/format-converter.jpg)
+
 ## Host Free on GitHub Pages (Works Offline on Android & iPhone)
 1. Fork or upload this repository to your GitHub account (personal `workspace-storage/`, `node_modules/`, `dist/`, and `target/` are automatically excluded by `.gitignore`).
 2. In your GitHub repository, open **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
@@ -17,7 +24,7 @@
 - **PDF Studio:** Annotate text, freehand sign, highlight, redact, rotate/reorder/delete pages, merge PDFs, and export to PDF, Word (`.docx`), or PNG.
 - **Image Lab:** Draw, stamp text & shapes, crop, rotate/flip, resize `W × H`, reduce or increase KB size, apply color filters, and export PNG/JPG/WebP/BMP/ICO/PDF/DOCX.
 - **Doc Writer:** Rich text editor with tables, checklists, templates, Markdown/DOCX import, and `.docx` / `.pdf` / `.png` / `.html` export.
-- **Format Converter:** High-DPI (up to 300 DPI) PDF ↔ Word ↔ Image conversion, batch `.zip` download, and automatic browser storage (`Recent Browser Files`).
+- **Format Converter:** High-DPI (up to 300 DPI) PDF ↔ Word ↔ Image conversion, PDF/Word/Image size reducer & KB adjustment, batch `.zip` download, and automatic browser storage (`Recent Browser Files`).
 - **6 Color Modes:** Daylight Paper, Warm Sandstone, Calm Sage, Nordic Slate, Matte Charcoal, Midnight Navy.
 
 ## Dev Mode (Optional)
