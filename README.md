@@ -1,12 +1,13 @@
 # QuietSuite.all
 
+**Live App (Desktop, Android & iPhone PWA):** [https://mukilan-v.github.io/quietsuite-all-PDF-Converter/](https://mukilan-v.github.io/quietsuite-all-PDF-Converter/)
+
 **QuietSuite.all** is a 100% offline-ready all-in-one **PDF Studio, Image Lab, Doc Writer, and Universal Format Converter** PWA built with **React, HTML5, CSS3, JavaScript, and optional Java Spring Boot REST API**.
 
 ## Host Free on GitHub Pages (Works Offline on Android & iPhone)
-1. Create a new repository on GitHub (for example `quietsuite-all`).
-2. Upload/push this project folder (personal `workspace-storage/`, `node_modules/`, `dist/`, and `target/` are automatically excluded by `.gitignore`).
-3. In your GitHub repository, open **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
-4. Once `.github/workflows/deploy-pages.yml` finishes, open your `https://<your-username>.github.io/<repo-name>/` link on your phone and tap **Install / Add to Home Screen** — all tools precache automatically for 100% offline use.
+1. Fork or upload this repository to your GitHub account (personal `workspace-storage/`, `node_modules/`, `dist/`, and `target/` are automatically excluded by `.gitignore`).
+2. In your GitHub repository, open **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
+3. Once `.github/workflows/deploy-pages.yml` finishes, open [https://mukilan-v.github.io/quietsuite-all-PDF-Converter/](https://mukilan-v.github.io/quietsuite-all-PDF-Converter/) (or your own `https://<your-username>.github.io/<repo-name>/` link) on your phone and tap **Install / Add to Home Screen** — all tools precache automatically for 100% offline use.
 
 ## Run Locally on Windows
 1. Double-click **`start-quietsuite.bat`**.
