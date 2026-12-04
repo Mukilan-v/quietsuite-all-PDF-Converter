@@ -27,6 +27,16 @@
 - **Format Converter:** High-DPI (up to 300 DPI) PDF ↔ Word ↔ Image conversion, PDF/Word/Image size reducer & KB adjustment, batch `.zip` download, and automatic browser storage (`Recent Browser Files`).
 - **6 Color Modes:** Daylight Paper, Warm Sandstone, Calm Sage, Nordic Slate, Matte Charcoal, Midnight Navy.
 
+## Technology Stack (Java Full-Stack + Offline-First PWA)
+- **Frontend:** React 18, Vite 6, HTML5, CSS3, Lucide React
+- **Offline PWA & Storage:** Custom Service Worker (`sw.js`) with build-time full asset precaching, Web App Manifest, and browser **IndexedDB** (`omnistudio-pwa-vault`)
+- **In-Browser Document & Media Engines:**
+  - **PDF:** `pdfjs-dist` (PDF.js + Web Worker) and `pdf-lib`
+  - **Rich Text / Word (`.docx`):** TipTap 2 (`@tiptap/react`), `mammoth`, `docx`, and `jszip`
+  - **Image Processing:** HTML5 Canvas 2D API, custom BMP/ICO encoders, and KB target compression
+- **Backend (Local Java Full-Stack Mode):** Java 21, Spring Boot 4.0.0 (`spring-boot-starter-webmvc`), Maven Wrapper, Apache PDFBox 3.0.3, and local file/JSON blob store (`workspace-storage/`, excluded from Git)
+- **Deployment & Hosting:** GitHub Actions + GitHub Pages (`frontend/` static PWA runs directly in the browser; running locally with `start-quietsuite.bat` runs both React and Spring Boot together on port `8085`)
+
 ## Dev Mode (Optional)
 - Backend (`backend/`): `./mvnw spring-boot:run` (or `.\mvnw.cmd spring-boot:run` on Windows)
 - Frontend (`frontend/`): `npm run dev` (proxies `/api` to `:8085`)
