@@ -308,11 +308,18 @@ function uint8ToBase64(bytes) {
   return btoa(bin);
 }
 
+function lnOf(el) {
+  const raw = el?.localName || el?.tagName || '';
+  const idx = raw.indexOf(':');
+  return (idx >= 0 ? raw.slice(idx + 1) : raw).toLowerCase();
+}
+
 function getAttrLocal(el, localName) {
   if (!el || !el.attributes) return '';
+  const target = localName.toLowerCase();
   for (const attr of el.attributes) {
-    const ln = attr.localName || attr.name.split(':').pop();
-    if (ln === localName) return attr.value || '';
+    const ln = (attr.localName || attr.name).split(':').pop().toLowerCase();
+    if (ln === target) return attr.value || '';
   }
   return '';
 }
@@ -330,30 +337,113 @@ function countHtmlContentStats(html) {
   return { textLen, imgCount: imgs.length, pageBreaks };
 }
 
+function sanitizeXmlString(xml) {
+  return String(xml || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+}
+
+function findBytesPattern(haystack, needle, start = 0) {
+  outer: for (let i = start; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function extractBitmapFromMetafile(bytes) {
+  if (!bytes || bytes.length < 32) return null;
+
+  // 1. Embedded PNG inside EMF/WMF
+  const pngHdr = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  const pngEnd = [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+  const pStart = findBytesPattern(bytes, pngHdr);
+  if (pStart >= 0) {
+    const pEnd = findBytesPattern(bytes, pngEnd, pStart + 8);
+    const slice = pEnd >= 0 ? bytes.subarray(pStart, pEnd + 8) : bytes.subarray(pStart);
+    return { mime: 'image/png', bytes: slice };
+  }
+
+  // 2. Embedded JPEG inside EMF/WMF
+  for (let i = 0; i < bytes.length - 4; i++) {
+    if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff && bytes[i + 3] >= 0xc0) {
+      for (let j = bytes.length - 2; j > i + 4; j--) {
+        if (bytes[j] === 0xff && bytes[j + 1] === 0xd9) {
+          return { mime: 'image/jpeg', bytes: bytes.subarray(i, j + 2) };
+        }
+      }
+    }
+  }
+
+  // 3. EMF EMR_STRETCHDIBITS (type 81) embedded DIB -> wrap in BMP header
+  if (bytes.length > 88 && bytes[0] === 0x01 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[3] === 0x00) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let pos = 0;
+    let bestBmp = null;
+    while (pos + 8 <= bytes.length) {
+      const recType = dv.getUint32(pos, true);
+      const recSize = dv.getUint32(pos + 4, true);
+      if (recSize < 8 || pos + recSize > bytes.length) break;
+      if (recType === 81 && recSize >= 80) {
+        const offBmi = dv.getUint32(pos + 48, true);
+        const cbBmi = dv.getUint32(pos + 52, true);
+        const offBits = dv.getUint32(pos + 56, true);
+        const cbBits = dv.getUint32(pos + 60, true);
+        if (cbBmi >= 40 && cbBits > 0 && offBmi + cbBmi <= recSize && offBits + cbBits <= recSize) {
+          const totalSize = 14 + cbBmi + cbBits;
+          const bmp = new Uint8Array(totalSize);
+          const bdv = new DataView(bmp.buffer);
+          bmp[0] = 0x42; // 'B'
+          bmp[1] = 0x4d; // 'M'
+          bdv.setUint32(2, totalSize, true);
+          bdv.setUint32(10, 14 + cbBmi, true);
+          bmp.set(bytes.subarray(pos + offBmi, pos + offBmi + cbBmi), 14);
+          bmp.set(bytes.subarray(pos + offBits, pos + offBits + cbBits), 14 + cbBmi);
+          if (!bestBmp || bmp.length > bestBmp.length) bestBmp = bmp;
+        }
+      }
+      if (recType === 14) break; // EMR_EOF
+      pos += recSize;
+    }
+    if (bestBmp) return { mime: 'image/bmp', bytes: bestBmp };
+  }
+
+  return null;
+}
+
 async function extractDocxXmlToHtml(arrayBuffer) {
   const zip = await JSZip.loadAsync(arrayBuffer);
   const relMap = {};
   const fallbackMediaList = [];
 
-  // Map every renderable media file in word/media/*
-  const mediaFiles = zip.file(/^word\/media\/.+/i).sort((a, b) =>
+  // Map every renderable media file in word/media/* (including bitmaps embedded inside EMF/WMF)
+  const mediaFiles = zip.file(/^word[\\/]media[\\/].+/i).sort((a, b) =>
     a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
   );
   const pathToDataUrl = {};
   for (const mf of mediaFiles) {
-    const extMatch = mf.name.match(/\.([^.]+)$/i);
+    const cleanName = mf.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    const extMatch = cleanName.match(/\.([^.]+)$/i);
     const ext = (extMatch?.[1] || '').toLowerCase();
-    const mime = RENDERABLE_MEDIA_MIMES[ext];
+    let mime = RENDERABLE_MEDIA_MIMES[ext];
+    let bytes = await mf.async('uint8array');
+
+    if (!mime && (ext === 'emf' || ext === 'wmf')) {
+      const extracted = extractBitmapFromMetafile(bytes);
+      if (extracted) {
+        mime = extracted.mime;
+        bytes = extracted.bytes;
+      }
+    }
     if (!mime) continue;
-    const bytes = await mf.async('uint8array');
+
     const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
-    const norm = mf.name.replace(/^\/+/, '');
-    pathToDataUrl[norm] = dataUrl;
-    pathToDataUrl[norm.replace(/^word\//i, '')] = dataUrl;
+    pathToDataUrl[cleanName] = dataUrl;
+    pathToDataUrl[cleanName.replace(/^word\//i, '')] = dataUrl;
     fallbackMediaList.push(dataUrl);
   }
 
-  const docFile = zip.file(/^word\/document\.xml$/i)[0] || zip.file(/^word\/document[^/]*\.xml$/i)[0];
+  const docFile = zip.file(/^word[\\/]document\.xml$/i)[0] || zip.file(/^word[\\/]document[^/\\]*\.xml$/i)[0];
   if (!docFile) {
     return {
       html: fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join(''),
@@ -361,29 +451,40 @@ async function extractDocxXmlToHtml(arrayBuffer) {
     };
   }
 
-  // Parse ONLY the document part's own .rels file so header/footer rIds never overwrite body image rIds
-  const docFileName = docFile.name.split('/').pop();
-  const docRelCandidates = zip.file(new RegExp(`^word/_rels/${docFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.rels$`, 'i'));
-  const relFiles = docRelCandidates.length > 0 ? docRelCandidates : zip.file(/^word\/_rels\/document[^/]*\.xml\.rels$/i);
+  // Parse document part's own .rels first, then secondary .rels only for unresolved rIds
+  const docFileName = docFile.name.replace(/\\/g, '/').split('/').pop();
+  const primaryRelFiles = zip.file(new RegExp(`^word[\\\\/]_rels[\\\\/]${docFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.rels$`, 'i'));
+  const secondaryRelFiles = zip.file(/^word[\\/]_rels[\\/].*\.rels$/i).filter((rf) => !primaryRelFiles.includes(rf));
   const domParser = new DOMParser();
-  for (const rf of relFiles) {
-    const relXml = await rf.async('string');
-    const relDoc = domParser.parseFromString(relXml, 'application/xml');
-    const relNodes = relDoc.getElementsByTagName('*');
-    for (const rn of relNodes) {
-      if (rn.localName !== 'Relationship') continue;
-      const id = rn.getAttribute('Id');
-      const target = (rn.getAttribute('Target') || '').replace(/^\.\.\//, '').replace(/^\/+/, '');
-      const fullTarget = target.startsWith('word/') ? target : `word/${target}`;
-      const dataUrl = pathToDataUrl[fullTarget] || pathToDataUrl[target];
-      if (id && dataUrl) {
-        relMap[id] = dataUrl;
+
+  const loadRels = async (files, overwrite) => {
+    for (const rf of files) {
+      const relXml = sanitizeXmlString(await rf.async('string'));
+      const relDoc = domParser.parseFromString(relXml, 'application/xml');
+      const relNodes = relDoc.getElementsByTagName('*');
+      for (const rn of relNodes) {
+        if (rn.localName !== 'Relationship') continue;
+        const id = rn.getAttribute('Id');
+        let rawTarget = rn.getAttribute('Target') || '';
+        try {
+          rawTarget = decodeURIComponent(rawTarget);
+        } catch {
+          // Keep raw target if not valid URI encoding
+        }
+        const target = rawTarget.replace(/\\/g, '/').replace(/^(\.\.\/)+/, '').replace(/^\/+/, '');
+        const fullTarget = target.startsWith('word/') ? target : `word/${target}`;
+        const dataUrl = pathToDataUrl[fullTarget] || pathToDataUrl[target];
+        if (id && dataUrl && (overwrite || !relMap[id])) {
+          relMap[id] = dataUrl;
+        }
       }
     }
-  }
+  };
+  await loadRels(primaryRelFiles, true);
+  await loadRels(secondaryRelFiles, false);
 
   // Support embedded altChunk HTML if the docx wraps HTML
-  const afChunks = zip.file(/^word\/afchunk.*\.(html?|xhtml)$/i);
+  const afChunks = zip.file(/^word[\\/]afchunk.*\.(html?|xhtml)$/i);
   if (afChunks.length > 0) {
     const htmlChunks = [];
     for (const chunk of afChunks) {
@@ -393,24 +494,34 @@ async function extractDocxXmlToHtml(arrayBuffer) {
     if (combined.trim()) return { html: combined, fallbackMediaList };
   }
 
-  const docXml = await docFile.async('string');
-  const xmlDoc = domParser.parseFromString(docXml, 'application/xml');
-  const body = Array.from(xmlDoc.getElementsByTagName('*')).find((el) => el.localName === 'body') || xmlDoc.documentElement;
+  const docXml = sanitizeXmlString(await docFile.async('string'));
+  let xmlDoc = domParser.parseFromString(docXml, 'application/xml');
+  if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
+    xmlDoc = domParser.parseFromString(docXml, 'text/html');
+  }
+  const body = Array.from(xmlDoc.getElementsByTagName('*')).find((el) => lnOf(el) === 'body') || xmlDoc.body || xmlDoc.documentElement;
   const parts = [];
 
   const collectParagraphParts = (pNode) => {
-    const pPr = Array.from(pNode.children).find((c) => c.localName === 'pPr');
+    const pPr = Array.from(pNode.children).find((c) => lnOf(c) === 'ppr');
     let styleVal = '';
     let hasPageBreakBefore = false;
+    let hasSectionBreakAfter = false;
     let isList = false;
 
     if (pPr) {
       for (const child of pPr.children) {
-        if (child.localName === 'pStyle') styleVal = (getAttrLocal(child, 'val') || '').toLowerCase();
-        if (child.localName === 'pageBreakBefore' && getAttrLocal(child, 'val') !== '0' && getAttrLocal(child, 'val') !== 'false') {
+        const cln = lnOf(child);
+        if (cln === 'pstyle') styleVal = (getAttrLocal(child, 'val') || '').toLowerCase();
+        if (cln === 'pagebreakbefore' && getAttrLocal(child, 'val') !== '0' && getAttrLocal(child, 'val') !== 'false') {
           hasPageBreakBefore = true;
         }
-        if (child.localName === 'numPr') isList = true;
+        if (cln === 'numpr') isList = true;
+        if (cln === 'sectpr') {
+          const st = Array.from(child.children).find((s) => lnOf(s) === 'type');
+          const stVal = (getAttrLocal(st, 'val') || '').toLowerCase();
+          if (stVal !== 'continuous') hasSectionBreakAfter = true;
+        }
       }
     }
 
@@ -444,35 +555,38 @@ async function extractDocxXmlToHtml(arrayBuffer) {
 
     const walkInline = (node, runBold = false) => {
       if (!node || node.nodeType !== 1) return;
-      const ln = node.localName;
+      const ln = lnOf(node);
 
-      if (ln === 'txbxContent') {
+      if (ln === 'txbxcontent') {
         nestedBoxes.push(node);
         return;
       }
 
-      if (ln === 'AlternateContent') {
-        const choice = Array.from(node.children).find((c) => c.localName === 'Choice');
-        const fallback = Array.from(node.children).find((c) => c.localName === 'Fallback');
-        const beforeText = textBuf.length;
+      if (ln === 'alternatecontent') {
+        const choice = Array.from(node.children).find((c) => lnOf(c) === 'choice');
+        const fallback = Array.from(node.children).find((c) => lnOf(c) === 'fallback');
+        const beforeTrim = textBuf.trim().length;
         const beforeImgs = inlineImages.length;
         const beforeBoxes = nestedBoxes.length;
         if (choice) walkInline(choice, runBold);
+        const nonEmptyNewBoxes = nestedBoxes
+          .slice(beforeBoxes)
+          .some((b) => (b.textContent || '').trim().length > 0 || Array.from(b.getElementsByTagName('*')).some((el) => lnOf(el) === 'blip' || lnOf(el) === 'imagedata' || lnOf(el) === 'fill'));
         const added =
-          textBuf.length > beforeText || inlineImages.length > beforeImgs || nestedBoxes.length > beforeBoxes;
+          textBuf.trim().length > beforeTrim || inlineImages.length > beforeImgs || nonEmptyNewBoxes;
         if (!added && fallback) walkInline(fallback, runBold);
         return;
       }
 
       if (ln === 'r') {
-        const rPr = Array.from(node.children).find((c) => c.localName === 'rPr');
-        const isB = rPr ? Array.from(rPr.children).some((c) => c.localName === 'b' && getAttrLocal(c, 'val') !== '0' && getAttrLocal(c, 'val') !== 'false') : runBold;
+        const rPr = Array.from(node.children).find((c) => lnOf(c) === 'rpr');
+        const isB = rPr ? Array.from(rPr.children).some((c) => lnOf(c) === 'b' && getAttrLocal(c, 'val') !== '0' && getAttrLocal(c, 'val') !== 'false') : runBold;
         if (isB && textBuf.length === 0) hasBold = true;
         for (const ch of node.children) walkInline(ch, isB);
         return;
       }
 
-      if (ln === 't' || ln === 'delText') {
+      if (ln === 't' || ln === 'deltext') {
         if (ln === 't') textBuf += node.textContent || '';
         return;
       }
@@ -509,28 +623,39 @@ async function extractDocxXmlToHtml(arrayBuffer) {
     };
 
     for (const ch of pNode.children) {
-      if (ch.localName !== 'pPr') walkInline(ch, false);
+      if (lnOf(ch) !== 'ppr') walkInline(ch, false);
     }
     flushParagraphSegment();
 
     for (const box of nestedBoxes) {
       walkBlockContainer(box);
     }
+    if (hasSectionBreakAfter) parts.push('<hr data-page-break="true" />');
   };
 
   const collectTable = (tblNode) => {
-    const trNodes = Array.from(tblNode.children).filter((c) => c.localName === 'tr');
+    const trNodes = Array.from(tblNode.children).filter((c) => lnOf(c) === 'tr');
     if (trNodes.length === 0) return;
+
+    // Unwrap 1x1 full-document/page-border wrapper tables cleanly into normal flowing blocks
+    if (trNodes.length === 1) {
+      const onlyCells = Array.from(trNodes[0].children).filter((c) => lnOf(c) === 'tc');
+      if (onlyCells.length === 1) {
+        walkBlockContainer(onlyCells[0]);
+        return;
+      }
+    }
 
     const rowsHtml = [];
     for (let rIdx = 0; rIdx < trNodes.length; rIdx++) {
-      const tcNodes = Array.from(trNodes[rIdx].children).filter((c) => c.localName === 'tc');
+      const tcNodes = Array.from(trNodes[rIdx].children).filter((c) => lnOf(c) === 'tc');
       const cellsHtml = [];
       for (const tc of tcNodes) {
         const cellInner = [];
-        const imgs = Array.from(tc.getElementsByTagName('*')).filter(
-          (el) => el.localName === 'blip' || el.localName === 'imagedata' || el.localName === 'fill'
-        );
+        const imgs = Array.from(tc.getElementsByTagName('*')).filter((el) => {
+          const l = lnOf(el);
+          return l === 'blip' || l === 'imagedata' || l === 'fill';
+        });
         const seenRids = new Set();
         for (const im of imgs) {
           const rId = getAttrLocal(im, 'embed') || getAttrLocal(im, 'link') || getAttrLocal(im, 'id') || getAttrLocal(im, 'relid');
@@ -539,11 +664,11 @@ async function extractDocxXmlToHtml(arrayBuffer) {
             cellInner.push(`<img src="${relMap[rId]}" />`);
           }
         }
-        const pNodes = Array.from(tc.getElementsByTagName('*')).filter((el) => el.localName === 'p');
+        const pNodes = Array.from(tc.getElementsByTagName('*')).filter((el) => lnOf(el) === 'p');
         const pTexts = pNodes
           .map((pn) =>
             Array.from(pn.getElementsByTagName('*'))
-              .filter((el) => el.localName === 't')
+              .filter((el) => lnOf(el) === 't')
               .map((t) => t.textContent || '')
               .join('')
               .trim()
@@ -560,20 +685,20 @@ async function extractDocxXmlToHtml(arrayBuffer) {
 
   const walkBlockContainer = (container) => {
     for (const ch of container.children) {
-      const ln = ch.localName;
+      const ln = lnOf(ch);
       if (ln === 'p') {
         collectParagraphParts(ch);
       } else if (ln === 'tbl') {
         collectTable(ch);
-      } else if (ln === 'sdt' || ln === 'sdtContent' || ln === 'smartTag' || ln === 'customXml') {
+      } else if (ln === 'sdt' || ln === 'sdtcontent' || ln === 'smarttag' || ln === 'customxml') {
         walkBlockContainer(ch);
-      } else if (ln === 'AlternateContent') {
-        const choice = Array.from(ch.children).find((c) => c.localName === 'Choice');
-        const fallback = Array.from(ch.children).find((c) => c.localName === 'Fallback');
+      } else if (ln === 'alternatecontent') {
+        const choice = Array.from(ch.children).find((c) => lnOf(c) === 'choice');
+        const fallback = Array.from(ch.children).find((c) => lnOf(c) === 'fallback');
         const before = parts.length;
         if (choice) walkBlockContainer(choice);
         if (parts.length === before && fallback) walkBlockContainer(fallback);
-      } else if (ln === 'sectPr') {
+      } else if (ln === 'sectpr') {
         // Section properties appear at the end; ignore trailing divider
       } else if (ch.children && ch.children.length > 0) {
         walkBlockContainer(ch);
@@ -586,6 +711,36 @@ async function extractDocxXmlToHtml(arrayBuffer) {
 }
 
 export async function parseDocxToHtml(arrayBuffer) {
+  const headBytes = new Uint8Array(arrayBuffer.slice(0, 512));
+  const isZip = headBytes[0] === 0x50 && headBytes[1] === 0x4b; // 'PK'
+  if (!isZip) {
+    if (
+      headBytes[0] === 0xd0 &&
+      headBytes[1] === 0xcf &&
+      headBytes[2] === 0x11 &&
+      headBytes[3] === 0xe0
+    ) {
+      throw new Error('This file is legacy binary Word (.doc) format. Save/Export it as modern .docx first, then convert.');
+    }
+    const textAll = new TextDecoder('utf-8', { fatal: false }).decode(arrayBuffer);
+    if (/<html[\s>]|<body[\s>]|<p[\s>]/i.test(textAll)) {
+      return textAll;
+    }
+    if (/^\s*\{\\rtf/i.test(textAll)) {
+      const plain = textAll
+        .replace(/\{\\[^{}]*\}/g, '')
+        .replace(/\\par\b/g, '\n')
+        .replace(/\\[a-z]+-?\d*\s?/gi, '')
+        .replace(/[{}]/g, '')
+        .trim();
+      return plain
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((line) => `<p>${escapeHtml(line)}</p>`)
+        .join('') || '<p></p>';
+    }
+  }
+
   let mammothHtml = '';
   try {
     const res = await mammoth.convertToHtml({ arrayBuffer });
@@ -696,32 +851,46 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
         const wrappedCells = row.cells.map((cellText) =>
           cellText ? wrapText(ctx, cellText, Math.max(40, colW - cellPadX * 2)) : []
         );
-        const maxLines = Math.max(1, ...wrappedCells.map((lines) => lines.length));
-        const rowH = Math.max(Math.round(38 * scale), maxLines * cellLineH + cellPadY * 2);
+        const totalRowLines = Math.max(1, ...wrappedCells.map((lines) => lines.length));
 
-        if (cursorY > marginY + 4 && cursorY + rowH > pageHeight - marginY) {
-          pushPage();
-          ctx.font = rowFont;
-        }
-
-        const topY = cursorY - Math.round(22 * scale);
-        row.cells.forEach((_, cIdx) => {
-          const x = marginX + cIdx * colW;
-          if (row.isHeader) {
-            ctx.fillStyle = '#f1f5f9';
-            ctx.fillRect(x, topY, colW, rowH);
+        let lineOffset = 0;
+        while (lineOffset < totalRowLines) {
+          const remainingH = pageHeight - marginY - cursorY;
+          const maxFitLines = Math.floor((remainingH - cellPadY * 2) / cellLineH);
+          if (maxFitLines < 1) {
+            if (cursorY > marginY + 4) {
+              pushPage();
+              ctx.font = rowFont;
+              continue;
+            }
           }
-          ctx.strokeStyle = '#cbd5e1';
-          ctx.lineWidth = Math.max(1, scale);
-          ctx.strokeRect(x, topY, colW, rowH);
-          ctx.font = rowFont;
-          ctx.fillStyle = '#111827';
-          const lines = wrappedCells[cIdx] || [];
-          lines.forEach((ln, lIdx) => {
-            ctx.fillText(ln, x + cellPadX, topY + cellPadY + cellPx + lIdx * cellLineH);
+          const linesForSlice = Math.max(1, Math.min(totalRowLines - lineOffset, maxFitLines || 1));
+          const sliceH = Math.max(Math.round(38 * scale), linesForSlice * cellLineH + cellPadY * 2);
+
+          const topY = cursorY - Math.round(22 * scale);
+          row.cells.forEach((_, cIdx) => {
+            const x = marginX + cIdx * colW;
+            if (row.isHeader && lineOffset === 0) {
+              ctx.fillStyle = '#f1f5f9';
+              ctx.fillRect(x, topY, colW, sliceH);
+            }
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = Math.max(1, scale);
+            ctx.strokeRect(x, topY, colW, sliceH);
+            ctx.font = rowFont;
+            ctx.fillStyle = '#111827';
+            const sliceLines = (wrappedCells[cIdx] || []).slice(lineOffset, lineOffset + linesForSlice);
+            sliceLines.forEach((ln, lIdx) => {
+              ctx.fillText(ln, x + cellPadX, topY + cellPadY + cellPx + lIdx * cellLineH);
+            });
           });
-        });
-        cursorY += rowH;
+          cursorY += sliceH;
+          lineOffset += linesForSlice;
+          if (lineOffset < totalRowLines) {
+            pushPage();
+            ctx.font = rowFont;
+          }
+        }
       }
       cursorY += Math.round(16 * scale);
       continue;
@@ -1366,12 +1535,29 @@ function extractRenderBlocks(root) {
       blocks.push({ type: 'image', src: node.getAttribute('src') });
       return;
     }
+    if (tag === 'SVG') {
+      try {
+        const xml = new XMLSerializer().serializeToString(node);
+        const svgUrl = `data:image/svg+xml;base64,${btoa(unescape(encodeURIComponent(xml)))}`;
+        blocks.push({ type: 'image', src: svgUrl });
+      } catch {
+        // Skip invalid inline SVG
+      }
+      return;
+    }
     if (tag === 'TABLE') {
       const trs = [];
       for (const ch of node.children) {
         if (ch.tagName === 'TR') trs.push(ch);
         else if (ch.tagName === 'TBODY' || ch.tagName === 'THEAD' || ch.tagName === 'TFOOT') {
           for (const row of ch.children) if (row.tagName === 'TR') trs.push(row);
+        }
+      }
+      if (trs.length === 1) {
+        const onlyCells = Array.from(trs[0].children).filter((c) => c.tagName === 'TH' || c.tagName === 'TD');
+        if (onlyCells.length === 1) {
+          Array.from(onlyCells[0].childNodes).forEach(walk);
+          return;
         }
       }
       const rows = [];
