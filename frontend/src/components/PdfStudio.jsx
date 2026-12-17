@@ -405,7 +405,8 @@ export default function PdfStudio({
   onClearIncoming,
   backendOnline,
   onNotify,
-  onRefreshVault
+  onRefreshVault,
+  onOpenInDocs
 }) {
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('QuietSuite-Document.pdf');
@@ -529,7 +530,7 @@ export default function PdfStudio({
   const loadPdfFromBytes = async (bytes, name, existingId = null) => {
     try {
       const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
-      const loadingTask = pdfjsLib.getDocument({ data: copy });
+      const loadingTask = pdfjsLib.getDocument({ data: copy.slice() });
       const doc = await loadingTask.promise;
       pdfDocRef.current = doc;
       setPdfBytes(copy);
@@ -544,6 +545,9 @@ export default function PdfStudio({
       );
       setCurrentPage(1);
       setVisiblePages(new Set([1, 2, 3, 4]));
+      setTool('copy');
+      setSelectedPdfText('');
+      lastSelectionRef.current = '';
       setAnnotations({});
       setSelectedAnnId(null);
       setServerInspect(null);
@@ -980,6 +984,21 @@ export default function PdfStudio({
     }
   };
 
+  const handleEditTextInDocWriter = async () => {
+    if (!pdfBytes || !onOpenInDocs) return;
+    setBusy(true);
+    try {
+      const bytes = await buildFlattenedPdfBytes();
+      const out = await convertPdfToWord(bytes, fileName, backendOnline);
+      onOpenInDocs({ name: out.docxName, html: out.htmlPreview });
+      onNotify(`Opened ${fileName} as editable text document`);
+    } catch (err) {
+      onNotify(`Could not open PDF text in Doc Writer: ${err.message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleExportToImages = async () => {
     if (!pdfBytes) return;
     setBusy(true);
@@ -1179,6 +1198,18 @@ export default function PdfStudio({
             {copiedFeedback ? <Check size={14} /> : <Copy size={14} />}
             <span>{copiedFeedback ? 'Copied' : selectedPdfText.trim() ? 'Copy Selected' : 'Copy Page'}</span>
           </button>
+          {onOpenInDocs && (
+            <button
+              className="btn"
+              disabled={busy || !pdfBytes}
+              onClick={handleEditTextInDocWriter}
+              title="Convert & edit all PDF text freely in Doc Writer"
+              style={{ padding: '6px 10px', fontSize: 12 }}
+            >
+              <FileEdit size={14} />
+              <span>Edit Text</span>
+            </button>
+          )}
           <button
             className={`btn btn-icon ${tool === 'select' ? 'active-tool' : ''}`}
             onClick={() => setTool('select')}
@@ -1410,6 +1441,11 @@ export default function PdfStudio({
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <h4 className="pane-title">Convert Formats</h4>
+            {onOpenInDocs && (
+              <button className="btn" style={{ width: '100%' }} onClick={handleEditTextInDocWriter} disabled={busy}>
+                <FileEdit size={14} /> Edit Text in Doc Writer
+              </button>
+            )}
             <button className="btn" style={{ width: '100%' }} onClick={handleExportToWord} disabled={busy}>
               <FileEdit size={14} /> Export as Word (.docx)
             </button>

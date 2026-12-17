@@ -320,6 +320,10 @@ export default function App() {
               backendOnline={backendOnline}
               onNotify={notify}
               onRefreshVault={refreshRecent}
+              onOpenInDocs={(docItem) => {
+                setIncomingFile({ kind: 'docs', name: docItem.name, html: docItem.html || '<p></p>' });
+                setActiveTab('docs');
+              }}
             />
           )}
 

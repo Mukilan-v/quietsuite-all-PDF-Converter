@@ -218,6 +218,54 @@ export default function ConvertStudio({
     setSourceFiles(next);
   };
 
+  const handleOpenSourceForEdit = async (sf) => {
+    if (!sf?.file || !onOpenConverted) return;
+    const lower = sf.name.toLowerCase();
+    try {
+      if (lower.endsWith('.pdf') || sf.file.type === 'application/pdf') {
+        const buf = await sf.file.arrayBuffer();
+        onOpenConverted({
+          kind: 'pdf',
+          name: sf.name,
+          bytes: new Uint8Array(buf)
+        });
+      } else if (sf.dataUrl || sf.file.type.startsWith('image/')) {
+        let dataUrl = sf.dataUrl;
+        if (!dataUrl) {
+          dataUrl = arrayBufferToDataUrl(await sf.file.arrayBuffer(), sf.file.type || 'image/png');
+        }
+        onOpenConverted({
+          kind: 'image',
+          name: sf.name,
+          dataUrl
+        });
+      } else if (lower.endsWith('.docx')) {
+        const html = await parseDocxToHtml(await sf.file.arrayBuffer());
+        onOpenConverted({
+          kind: 'docs',
+          name: sf.name,
+          html
+        });
+      } else {
+        const raw = await sf.file.text();
+        const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const html = lower.endsWith('.html')
+          ? raw
+          : raw
+              .split(/\r?\n/)
+              .map((l) => `<p>${esc(l) || '<br>'}</p>`)
+              .join('');
+        onOpenConverted({
+          kind: 'docs',
+          name: sf.name,
+          html
+        });
+      }
+    } catch (err) {
+      onNotify(`Could not open ${sf.name}: ${err.message}`);
+    }
+  };
+
   const autoSaveToBrowser = async (items) => {
     try {
       for (const resItem of items) {
@@ -607,6 +655,14 @@ export default function ConvertStudio({
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{formatBytes(sf.size)}</div>
                   </div>
                   <div className="toolbar-group">
+                    <button
+                      className="btn"
+                      style={{ padding: '4px 9px', fontSize: 11.5 }}
+                      onClick={() => handleOpenSourceForEdit(sf)}
+                      title="Open directly in Studio Editor with Copy Text enabled"
+                    >
+                      <ExternalLink size={12} /> Edit
+                    </button>
                     {activeModeMeta.multiple && (
                       <>
                         <button className="btn btn-icon" onClick={() => moveSource(idx, -1)}>

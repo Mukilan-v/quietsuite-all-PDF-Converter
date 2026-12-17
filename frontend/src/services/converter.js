@@ -1780,11 +1780,13 @@ export async function resizeAndAdjustPdfKb(pdfBytes, options = {}) {
   for (let i = 1; i <= pdfJsDoc.numPages; i++) {
     const page = await pdfJsDoc.getPage(i);
     const ptViewport = page.getViewport({ scale: 1 });
-    basePages.push({ page, ptWidth: ptViewport.width, ptHeight: ptViewport.height });
+    const textContent = await page.getTextContent().catch(() => null);
+    basePages.push({ page, ptWidth: ptViewport.width, ptHeight: ptViewport.height, textContent });
   }
 
   const renderCompressedPdf = async (renderScale, jpegQuality) => {
     const outDoc = await PDFDocument.create();
+    const hiddenFont = await outDoc.embedFont(StandardFonts.Helvetica);
     for (const item of basePages) {
       const viewport = item.page.getViewport({ scale: renderScale });
       const canvas = createPaperCanvas(Math.max(1, Math.round(viewport.width)), Math.max(1, Math.round(viewport.height)));
@@ -1795,6 +1797,28 @@ export async function resizeAndAdjustPdfKb(pdfBytes, options = {}) {
       const embedded = await outDoc.embedJpg(jpgBytes);
       const outPage = outDoc.addPage([item.ptWidth, item.ptHeight]);
       outPage.drawImage(embedded, { x: 0, y: 0, width: item.ptWidth, height: item.ptHeight });
+
+      if (item.textContent?.items?.length) {
+        for (const tItem of item.textContent.items) {
+          if (!tItem?.str || !tItem.str.trim() || !Array.isArray(tItem.transform)) continue;
+          const clean = Array.from(tItem.str)
+            .filter((ch) => canEncodeWithFont(hiddenFont, ch))
+            .join('');
+          if (!clean.trim()) continue;
+          const tx = Number(tItem.transform[4]) || 0;
+          const ty = Number(tItem.transform[5]) || 0;
+          const fontSize = Math.max(6, Math.min(72, Math.hypot(tItem.transform[0] || 0, tItem.transform[1] || 0) || 10));
+          if (tx >= -20 && tx <= item.ptWidth + 20 && ty >= -20 && ty <= item.ptHeight + 20) {
+            outPage.drawText(clean, {
+              x: tx,
+              y: ty,
+              size: fontSize,
+              font: hiddenFont,
+              opacity: 0
+            });
+          }
+        }
+      }
     }
     return outDoc.save({ useObjectStreams: true, addDefaultPage: false });
   };
