@@ -13,6 +13,7 @@ import {
   Highlighter,
   Square,
   MousePointer,
+  TextSelect,
   RotateCw,
   Trash2,
   ArrowUp,
@@ -51,7 +52,7 @@ function hexToRgbTuple(hex) {
 }
 
 function getHdScale(cssW = 680) {
-  return Math.min(3, Math.max(2, window.devicePixelRatio || 2), Math.max(1, 2800 / Math.max(1, cssW)));
+  return Math.min(4, Math.max(2.5, (window.devicePixelRatio || 1) * 2), Math.max(1, 3840 / Math.max(1, cssW)));
 }
 
 function drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId) {
@@ -143,22 +144,36 @@ function PdfPageCard({
   const [boxSize, setBoxSize] = useState({ width: Math.round(595 * zoom), height: Math.round(842 * zoom) });
   const baseCanvasRef = useRef(null);
   const overlayCanvasRef = useRef(null);
+  const textLayerRef = useRef(null);
   const renderTaskRef = useRef(null);
+  const textLayerTaskRef = useRef(null);
 
   useEffect(() => {
     let cancelled = false;
+    const cancelTextLayer = () => {
+      if (textLayerTaskRef.current) {
+        try {
+          textLayerTaskRef.current.cancel();
+        } catch {
+          // Ignore cancel
+        }
+        textLayerTaskRef.current = null;
+      }
+    };
+
     const measureAndRender = async () => {
       if (!doc || !meta) return;
       const page = await doc.getPage(meta.origIndex + 1);
       if (cancelled) return;
 
       const cssViewport = page.getViewport({ scale: zoom, rotation: (page.rotate + meta.rotation) % 360 });
-      const cssW = Math.max(1, Math.round(cssViewport.width));
-      const cssH = Math.max(1, Math.round(cssViewport.height));
+      const cssW = Math.max(1, Math.floor(cssViewport.width));
+      const cssH = Math.max(1, Math.floor(cssViewport.height));
       setBoxSize({ width: cssW, height: cssH });
 
       const canvas = baseCanvasRef.current;
       const overlay = overlayCanvasRef.current;
+      const textLayerEl = textLayerRef.current;
       if (!canvas || !overlay) return;
 
       if (!shouldRender) {
@@ -169,6 +184,8 @@ function PdfPageCard({
             // Ignore cancel
           }
         }
+        cancelTextLayer();
+        textLayerEl?.replaceChildren();
         canvas.width = 0;
         canvas.height = 0;
         overlay.width = 0;
@@ -176,11 +193,7 @@ function PdfPageCard({
         return;
       }
 
-      const hdFactor = getHdScale(cssW);
-      const hdViewport = page.getViewport({
-        scale: zoom * hdFactor,
-        rotation: (page.rotate + meta.rotation) % 360
-      });
+      const outputScale = getHdScale(cssW);
 
       if (renderTaskRef.current) {
         try {
@@ -189,9 +202,10 @@ function PdfPageCard({
           // Ignore cancel
         }
       }
+      cancelTextLayer();
 
-      canvas.width = Math.round(cssW * hdFactor);
-      canvas.height = Math.round(cssH * hdFactor);
+      canvas.width = Math.max(1, Math.floor(cssViewport.width * outputScale));
+      canvas.height = Math.max(1, Math.floor(cssViewport.height * outputScale));
       canvas.style.width = `${cssW}px`;
       canvas.style.height = `${cssH}px`;
 
@@ -205,15 +219,31 @@ function PdfPageCard({
       ctx.imageSmoothingQuality = 'high';
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      const task = page.render({ canvasContext: ctx, viewport: hdViewport });
+      const task = page.render({
+        canvasContext: ctx,
+        viewport: cssViewport,
+        transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null
+      });
       renderTaskRef.current = task;
       try {
         await task.promise;
         if (!cancelled) {
-          drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId);
+          drawPageAnnotations(overlay, list, zoom, outputScale, selectedAnnId);
+          if (textLayerEl) {
+            textLayerEl.replaceChildren();
+            textLayerEl.style.setProperty('--scale-factor', String(cssViewport.scale));
+            textLayerEl.style.setProperty('--total-scale-factor', String(cssViewport.scale));
+            const tl = new pdfjsLib.TextLayer({
+              textContentSource: page.streamTextContent(),
+              container: textLayerEl,
+              viewport: cssViewport
+            });
+            textLayerTaskRef.current = tl;
+            await tl.render();
+          }
         }
       } catch (err) {
-        if (err?.name !== 'RenderingCancelledException') {
+        if (err?.name !== 'RenderingCancelledException' && err?.name !== 'AbortException') {
           // Ignore fast-scroll cancellation
         }
       }
@@ -229,6 +259,7 @@ function PdfPageCard({
           // Ignore cancel
         }
       }
+      cancelTextLayer();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc, meta.origIndex, meta.rotation, zoom, pdfBytes, shouldRender]);
@@ -249,7 +280,7 @@ function PdfPageCard({
       </div>
       <div
         className="pdf-stage-wrap"
-        style={{ width: boxSize.width, height: boxSize.height }}
+        style={{ width: boxSize.width, height: boxSize.height, '--scale-factor': zoom }}
       >
         <canvas ref={baseCanvasRef} style={{ display: 'block' }} />
         <canvas
@@ -260,9 +291,16 @@ function PdfPageCard({
           style={{
             position: 'absolute',
             inset: 0,
+            zIndex: tool === 'copy' ? 2 : 3,
+            pointerEvents: tool === 'copy' ? 'none' : 'auto',
             cursor: tool === 'select' ? 'default' : 'crosshair',
-            touchAction: tool === 'select' ? 'pan-y pinch-zoom' : 'none'
+            touchAction: tool === 'copy' || tool === 'select' ? 'pan-y pinch-zoom' : 'none'
           }}
+        />
+        <div
+          ref={textLayerRef}
+          className={`pdf-text-layer textLayer ${tool === 'copy' ? '' : 'is-disabled'}`}
+          style={{ zIndex: tool === 'copy' ? 3 : 1 }}
         />
       </div>
     </div>
@@ -282,7 +320,7 @@ export default function PdfStudio({
   const [pageCount, setPageCount] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState(1.15);
-  const [tool, setTool] = useState('select'); // select | text | pen | highlight | rect
+  const [tool, setTool] = useState('copy'); // copy | select | text | pen | highlight | rect
   const [color, setColor] = useState('#ef4444');
   const [fontSize, setFontSize] = useState(18);
   const [strokeWidth, setStrokeWidth] = useState(3);
@@ -936,6 +974,13 @@ export default function PdfStudio({
         </div>
 
         <div className="toolbar-group">
+          <button
+            className={`btn btn-icon ${tool === 'copy' ? 'active-tool' : ''}`}
+            onClick={() => setTool('copy')}
+            title="Select & Copy Text"
+          >
+            <TextSelect size={15} />
+          </button>
           <button
             className={`btn btn-icon ${tool === 'select' ? 'active-tool' : ''}`}
             onClick={() => setTool('select')}

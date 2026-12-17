@@ -796,6 +796,49 @@ body,
   user-select: none;
 }
 
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  text-align: initial;
+  line-height: 1;
+  opacity: 1;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pdf-text-layer ::selection {
+  background: rgba(37, 99, 235, 0.28);
+  color: transparent;
+}
+
+.pdf-text-layer br::selection {
+  background: transparent;
+}
+
+.pdf-text-layer.is-disabled,
+.pdf-text-layer.is-disabled :is(span, br) {
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 .pdf-stage-wrap {
   position: relative;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.25);
