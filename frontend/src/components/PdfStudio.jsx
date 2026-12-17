@@ -50,8 +50,8 @@ function hexToRgbTuple(hex) {
   return rgb(isNaN(r) ? 0 : r, isNaN(g) ? 0 : g, isNaN(b) ? 0 : b);
 }
 
-function getHdScale() {
-  return Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+function getHdScale(cssW = 680) {
+  return Math.min(3, Math.max(2, window.devicePixelRatio || 2), Math.max(1, 2800 / Math.max(1, cssW)));
 }
 
 function drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId) {
@@ -176,7 +176,7 @@ function PdfPageCard({
         return;
       }
 
-      const hdFactor = getHdScale();
+      const hdFactor = getHdScale(cssW);
       const hdViewport = page.getViewport({
         scale: zoom * hdFactor,
         rotation: (page.rotate + meta.rotation) % 360
@@ -235,7 +235,7 @@ function PdfPageCard({
 
   useEffect(() => {
     if (!shouldRender) return;
-    drawPageAnnotations(overlayCanvasRef.current, list, zoom, getHdScale(), selectedAnnId);
+    drawPageAnnotations(overlayCanvasRef.current, list, zoom, getHdScale(boxSize.width), selectedAnnId);
   }, [list, selectedAnnId, zoom, shouldRender, boxSize]);
 
   return (
