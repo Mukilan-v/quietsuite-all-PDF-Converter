@@ -14,6 +14,8 @@ import {
   Square,
   MousePointer,
   TextSelect,
+  Copy,
+  Check,
   RotateCw,
   Trash2,
   ArrowUp,
@@ -53,6 +55,64 @@ function hexToRgbTuple(hex) {
 
 function getHdScale(cssW = 680) {
   return Math.min(4, Math.max(2.5, (window.devicePixelRatio || 1) * 2), Math.max(1, 3840 / Math.max(1, cssW)));
+}
+
+async function copyStringToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to textarea copy
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+async function extractPageText(doc, origIndex) {
+  if (!doc || origIndex == null) return '';
+  const page = await doc.getPage(origIndex + 1);
+  const content = await page.getTextContent();
+  const lines = [];
+  let currentLine = [];
+  let lastY = null;
+  for (const item of content.items || []) {
+    if (!item || typeof item.str !== 'string') continue;
+    const y = Array.isArray(item.transform) ? item.transform[5] : null;
+    if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+      const joined = currentLine.join('').trim();
+      if (joined) lines.push(joined);
+      currentLine = [];
+    }
+    if (item.str) currentLine.push(item.str);
+    if (item.hasEOL) {
+      const joined = currentLine.join('').trim();
+      if (joined) lines.push(joined);
+      currentLine = [];
+      lastY = null;
+    } else if (y !== null) {
+      lastY = y;
+    }
+  }
+  const tail = currentLine.join('').trim();
+  if (tail) lines.push(tail);
+  return lines.join('\n');
 }
 
 function drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId) {
@@ -142,11 +202,26 @@ function PdfPageCard({
   onPointerUp
 }) {
   const [boxSize, setBoxSize] = useState({ width: Math.round(595 * zoom), height: Math.round(842 * zoom) });
+  const [pageHasText, setPageHasText] = useState(null);
   const baseCanvasRef = useRef(null);
   const overlayCanvasRef = useRef(null);
   const textLayerRef = useRef(null);
   const renderTaskRef = useRef(null);
   const textLayerTaskRef = useRef(null);
+
+  useEffect(() => {
+    const clearSelecting = () => {
+      textLayerRef.current?.classList.remove('selecting');
+    };
+    window.addEventListener('pointerup', clearSelecting);
+    window.addEventListener('pointercancel', clearSelecting);
+    window.addEventListener('blur', clearSelecting);
+    return () => {
+      window.removeEventListener('pointerup', clearSelecting);
+      window.removeEventListener('pointercancel', clearSelecting);
+      window.removeEventListener('blur', clearSelecting);
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -225,22 +300,33 @@ function PdfPageCard({
         transform: outputScale !== 1 ? [outputScale, 0, 0, outputScale, 0, 0] : null
       });
       renderTaskRef.current = task;
+
+      let tl = null;
+      let textPromise = Promise.resolve();
+      if (textLayerEl) {
+        textLayerEl.replaceChildren();
+        textLayerEl.style.setProperty('--scale-factor', String(cssViewport.scale));
+        textLayerEl.style.setProperty('--total-scale-factor', String(cssViewport.scale));
+        tl = new pdfjsLib.TextLayer({
+          textContentSource: page.streamTextContent(),
+          container: textLayerEl,
+          viewport: cssViewport
+        });
+        textLayerTaskRef.current = tl;
+        textPromise = tl.render().then(() => {
+          if (cancelled || !textLayerRef.current) return;
+          const endDiv = document.createElement('div');
+          endDiv.className = 'endOfContent';
+          textLayerRef.current.append(endDiv);
+          const hasText = (tl.textContentItemsStr || []).some((s) => s && s.trim().length > 0);
+          setPageHasText(hasText);
+        });
+      }
+
       try {
-        await task.promise;
+        await Promise.all([task.promise, textPromise]);
         if (!cancelled) {
           drawPageAnnotations(overlay, list, zoom, outputScale, selectedAnnId);
-          if (textLayerEl) {
-            textLayerEl.replaceChildren();
-            textLayerEl.style.setProperty('--scale-factor', String(cssViewport.scale));
-            textLayerEl.style.setProperty('--total-scale-factor', String(cssViewport.scale));
-            const tl = new pdfjsLib.TextLayer({
-              textContentSource: page.streamTextContent(),
-              container: textLayerEl,
-              viewport: cssViewport
-            });
-            textLayerTaskRef.current = tl;
-            await tl.render();
-          }
         }
       } catch (err) {
         if (err?.name !== 'RenderingCancelledException' && err?.name !== 'AbortException') {
@@ -277,6 +363,7 @@ function PdfPageCard({
     >
       <div className="pdf-page-badge">
         Page {pageNum} of {totalPages}
+        {pageHasText === false ? ' • Image-only page (no selectable text)' : ''}
       </div>
       <div
         className="pdf-stage-wrap"
@@ -301,6 +388,12 @@ function PdfPageCard({
           ref={textLayerRef}
           className={`pdf-text-layer textLayer ${tool === 'copy' ? '' : 'is-disabled'}`}
           style={{ zIndex: tool === 'copy' ? 3 : 1 }}
+          onPointerDown={(e) => {
+            if (tool !== 'copy') return;
+            if (e.target !== e.currentTarget && !e.target.classList.contains('endOfContent')) {
+              e.currentTarget.classList.add('selecting');
+            }
+          }}
         />
       </div>
     </div>
@@ -331,12 +424,107 @@ export default function PdfStudio({
   const [serverInspect, setServerInspect] = useState(null);
   const [busy, setBusy] = useState(false);
   const [visiblePages, setVisiblePages] = useState(() => new Set([1, 2, 3, 4]));
+  const [selectedPdfText, setSelectedPdfText] = useState('');
+  const [copiedFeedback, setCopiedFeedback] = useState(false);
 
   const stageViewportRef = useRef(null);
   const pageElsRef = useRef({});
   const suppressScrollSyncUntilRef = useRef(0);
   const pdfDocRef = useRef(null);
   const drawingRef = useRef(null);
+  const pointerDraggingSelRef = useRef(false);
+  const lastSelectionRef = useRef('');
+
+  useEffect(() => {
+    const syncSelection = () => {
+      if (pointerDraggingSelRef.current) return;
+      const sel = window.getSelection();
+      const root = stageViewportRef.current;
+      if (!sel || sel.rangeCount === 0 || !root) {
+        lastSelectionRef.current = '';
+        setSelectedPdfText('');
+        return;
+      }
+      const anchorInStage = sel.anchorNode && root.contains(sel.anchorNode);
+      const focusInStage = sel.focusNode && root.contains(sel.focusNode);
+      const text = anchorInStage || focusInStage ? sel.toString() : '';
+      if (text.trim()) {
+        lastSelectionRef.current = text;
+        setSelectedPdfText(text);
+      } else {
+        lastSelectionRef.current = '';
+        setSelectedPdfText('');
+      }
+    };
+
+    const onPointerDownDoc = (e) => {
+      if (stageViewportRef.current?.contains(e.target)) {
+        pointerDraggingSelRef.current = true;
+      }
+    };
+    const onPointerEndDoc = () => {
+      if (pointerDraggingSelRef.current) {
+        pointerDraggingSelRef.current = false;
+        requestAnimationFrame(syncSelection);
+      } else {
+        requestAnimationFrame(syncSelection);
+      }
+    };
+    const onNativeCopy = () => {
+      const text = window.getSelection()?.toString() || '';
+      if (text.trim() && stageViewportRef.current?.contains(window.getSelection()?.anchorNode)) {
+        setCopiedFeedback(true);
+        setTimeout(() => setCopiedFeedback(false), 1600);
+        onNotify(`Copied ${text.trim().length} characters`);
+      }
+    };
+
+    document.addEventListener('pointerdown', onPointerDownDoc);
+    window.addEventListener('pointerup', onPointerEndDoc);
+    window.addEventListener('keyup', onPointerEndDoc);
+    window.addEventListener('touchend', onPointerEndDoc);
+    document.addEventListener('selectionchange', syncSelection);
+    document.addEventListener('copy', onNativeCopy);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDownDoc);
+      window.removeEventListener('pointerup', onPointerEndDoc);
+      window.removeEventListener('keyup', onPointerEndDoc);
+      window.removeEventListener('touchend', onPointerEndDoc);
+      document.removeEventListener('selectionchange', syncSelection);
+      document.removeEventListener('copy', onNativeCopy);
+    };
+  }, [onNotify]);
+
+  const handleCopyPdfText = async () => {
+    const liveSel = window.getSelection()?.toString() || '';
+    const candidate = liveSel.trim() ? liveSel : lastSelectionRef.current;
+    if (candidate.trim()) {
+      const ok = await copyStringToClipboard(candidate);
+      if (ok) {
+        setCopiedFeedback(true);
+        setTimeout(() => setCopiedFeedback(false), 1600);
+        onNotify(`Copied ${candidate.trim().length} characters`);
+      } else {
+        onNotify('Clipboard blocked — press Ctrl+C to copy');
+      }
+      return;
+    }
+
+    const meta = pageOrder[currentPage - 1];
+    const pageText = await extractPageText(pdfDocRef.current, meta?.origIndex);
+    if (!pageText.trim()) {
+      onNotify('This PDF page is image-only (no selectable text). Re-convert .docx in Convert -> Word / Doc -> PDF.');
+      return;
+    }
+    const ok = await copyStringToClipboard(pageText);
+    if (ok) {
+      setCopiedFeedback(true);
+      setTimeout(() => setCopiedFeedback(false), 1600);
+      onNotify(`Copied all text from Page ${currentPage} (${pageText.length} chars)`);
+    } else {
+      onNotify('Clipboard blocked — select text and press Ctrl+C');
+    }
+  };
 
   const loadPdfFromBytes = async (bytes, name, existingId = null) => {
     try {
@@ -982,6 +1170,16 @@ export default function PdfStudio({
             <TextSelect size={15} />
           </button>
           <button
+            className="btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleCopyPdfText}
+            title="Copy selected text (or copy current page text)"
+            style={{ padding: '6px 10px', fontSize: 12 }}
+          >
+            {copiedFeedback ? <Check size={14} /> : <Copy size={14} />}
+            <span>{copiedFeedback ? 'Copied' : selectedPdfText.trim() ? 'Copy Selected' : 'Copy Page'}</span>
+          </button>
+          <button
             className={`btn btn-icon ${tool === 'select' ? 'active-tool' : ''}`}
             onClick={() => setTool('select')}
             title="Select & Move"
@@ -1110,6 +1308,23 @@ export default function PdfStudio({
           onScroll={handleStageScroll}
           className="stage-viewport pdf-continuous"
         >
+          {selectedPdfText.trim() ? (
+            <div className="pdf-copy-floating">
+              <button
+                type="button"
+                className="pdf-copy-floating-btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleCopyPdfText}
+              >
+                {copiedFeedback ? <Check size={13} /> : <Copy size={13} />}
+                <span>
+                  {copiedFeedback
+                    ? 'Copied!'
+                    : `Copy Selected (${selectedPdfText.trim().length} chars)`}
+                </span>
+              </button>
+            </div>
+          ) : null}
           <div className="pdf-continuous-stack">
             {pageOrder.map((meta, idx) => {
               const pNum = idx + 1;
