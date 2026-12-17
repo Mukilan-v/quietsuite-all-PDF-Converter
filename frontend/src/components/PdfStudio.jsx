@@ -115,6 +115,207 @@ async function extractPageText(doc, origIndex) {
   return lines.join('\n');
 }
 
+function getVisualLineGroups(container) {
+  const spans = Array.from(container.querySelectorAll('span')).filter(
+    (s) =>
+      !s.classList.contains('markedContent') &&
+      s.getAttribute('role') !== 'img' &&
+      s.firstChild?.nodeType === Node.TEXT_NODE &&
+      s.textContent.length > 0
+  );
+  const measured = [];
+  for (const span of spans) {
+    const rect = span.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    measured.push({
+      span,
+      textNode: span.firstChild,
+      rect,
+      midY: (rect.top + rect.bottom) / 2
+    });
+  }
+  measured.sort((a, b) => a.midY - b.midY || a.rect.left - b.rect.left);
+
+  const lines = [];
+  for (const item of measured) {
+    const lastLine = lines[lines.length - 1];
+    if (
+      lastLine &&
+      Math.abs(item.midY - lastLine.midY) <= Math.max(4, Math.min(item.rect.height, lastLine.avgH) * 0.55)
+    ) {
+      lastLine.items.push(item);
+      lastLine.top = Math.min(lastLine.top, item.rect.top);
+      lastLine.bottom = Math.max(lastLine.bottom, item.rect.bottom);
+      lastLine.midY = (lastLine.top + lastLine.bottom) / 2;
+      lastLine.avgH = (lastLine.avgH + item.rect.height) / 2;
+    } else {
+      lines.push({
+        top: item.rect.top,
+        bottom: item.rect.bottom,
+        midY: item.midY,
+        avgH: item.rect.height,
+        items: [item]
+      });
+    }
+  }
+  for (const line of lines) {
+    line.items.sort((a, b) => a.rect.left - b.rect.left);
+  }
+  return lines;
+}
+
+function normalizeTextLayerOrder(container) {
+  if (!container) return;
+  const cRect = container.getBoundingClientRect();
+  const lines = getVisualLineGroups(container);
+
+  if (lines.length === 0) {
+    const endDiv = document.createElement('div');
+    endDiv.className = 'endOfContent';
+    container.append(endDiv);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  lines.forEach((line, lineIdx) => {
+    let prevItem = null;
+    for (const item of line.items) {
+      if (
+        prevItem !== null &&
+        item.rect.left - prevItem.rect.right > Math.max(1.5, item.rect.height * 0.16) &&
+        !/\s$/.test(prevItem.span.textContent) &&
+        !/^\s/.test(item.span.textContent)
+      ) {
+        const spaceSpan = document.createElement('span');
+        spaceSpan.setAttribute('role', 'presentation');
+        spaceSpan.textContent = ' ';
+        spaceSpan.style.fontSize = prevItem.span.style.fontSize;
+        spaceSpan.style.fontFamily = prevItem.span.style.fontFamily;
+        if (cRect.width > 0 && cRect.height > 0) {
+          spaceSpan.style.left = `${(((prevItem.rect.right - cRect.left) / cRect.width) * 100).toFixed(3)}%`;
+          spaceSpan.style.top = `${(((prevItem.rect.top - cRect.top) / cRect.height) * 100).toFixed(3)}%`;
+        }
+        frag.append(spaceSpan);
+      }
+      if (item.span.parentElement !== container && cRect.width > 0 && cRect.height > 0) {
+        item.span.style.left = `${(((item.rect.left - cRect.left) / cRect.width) * 100).toFixed(3)}%`;
+        item.span.style.top = `${(((item.rect.top - cRect.top) / cRect.height) * 100).toFixed(3)}%`;
+      }
+      frag.append(item.span);
+      prevItem = item;
+    }
+    if (lineIdx < lines.length - 1) {
+      const br = document.createElement('br');
+      br.setAttribute('role', 'presentation');
+      frag.append(br);
+    }
+  });
+  const endDiv = document.createElement('div');
+  endDiv.className = 'endOfContent';
+  frag.append(endDiv);
+  container.replaceChildren(frag);
+}
+
+function getCaretOffsetInTextNode(textNode, clientX) {
+  const len = textNode.length;
+  if (len <= 0) return 0;
+  const range = document.createRange();
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    range.setStart(textNode, mid);
+    range.setEnd(textNode, mid + 1);
+    const charRect = range.getBoundingClientRect();
+    const charMid = (charRect.left + charRect.right) / 2;
+    if (clientX < charMid) hi = mid;
+    else lo = mid + 1;
+  }
+  range.detach?.();
+  return lo;
+}
+
+function findTextCaretAtPoint(stageRoot, clientX, clientY) {
+  if (!stageRoot) return null;
+
+  // 1. Native caret when directly inside a rendered PDF text span
+  let nativeNode = null;
+  let nativeOffset = 0;
+  if (document.caretPositionFromPoint) {
+    const pos = document.caretPositionFromPoint(clientX, clientY);
+    nativeNode = pos?.offsetNode || null;
+    nativeOffset = pos?.offset ?? 0;
+  } else if (document.caretRangeFromPoint) {
+    const r = document.caretRangeFromPoint(clientX, clientY);
+    nativeNode = r?.startContainer || null;
+    nativeOffset = r?.startOffset ?? 0;
+  }
+  if (nativeNode && nativeNode.nodeType === Node.TEXT_NODE) {
+    const parentSpan = nativeNode.parentElement?.closest('.pdf-text-layer:not(.is-disabled) span');
+    if (parentSpan && stageRoot.contains(parentSpan)) {
+      const sr = parentSpan.getBoundingClientRect();
+      if (clientX >= sr.left - 2 && clientX <= sr.right + 2 && clientY >= sr.top - 2 && clientY <= sr.bottom + 2) {
+        return { node: nativeNode, offset: nativeOffset };
+      }
+    }
+  }
+
+  // 2. Snap smoothly across line gaps, word gaps, margins, and page breaks
+  const layers = Array.from(stageRoot.querySelectorAll('.pdf-text-layer:not(.is-disabled)'));
+  if (!layers.length) return null;
+
+  let bestLayer = null;
+  let bestLayerDist = Infinity;
+  for (const layer of layers) {
+    if (!layer.querySelector('span')) continue;
+    const lr = layer.getBoundingClientRect();
+    if (lr.width <= 0 || lr.height <= 0) continue;
+    const distY = clientY < lr.top ? lr.top - clientY : clientY > lr.bottom ? clientY - lr.bottom : 0;
+    if (distY < bestLayerDist) {
+      bestLayerDist = distY;
+      bestLayer = layer;
+    }
+  }
+  if (!bestLayer) return null;
+
+  const lines = getVisualLineGroups(bestLayer);
+  if (!lines.length) return null;
+
+  let bestLine = lines[0];
+  let bestLineDist = Infinity;
+  for (const line of lines) {
+    const dist = clientY < line.top ? line.top - clientY : clientY > line.bottom ? clientY - line.bottom : 0;
+    if (dist < bestLineDist) {
+      bestLineDist = dist;
+      bestLine = line;
+    }
+  }
+
+  const items = bestLine.items;
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (clientX <= first.rect.left) {
+    return { node: first.textNode, offset: 0 };
+  }
+  if (clientX >= last.rect.right) {
+    return { node: last.textNode, offset: last.textNode.length };
+  }
+
+  let bestItem = items[0];
+  let bestItemDistX = Infinity;
+  for (const item of items) {
+    const dx = clientX < item.rect.left ? item.rect.left - clientX : clientX > item.rect.right ? clientX - item.rect.right : 0;
+    if (dx < bestItemDistX) {
+      bestItemDistX = dx;
+      bestItem = item;
+    }
+  }
+  return {
+    node: bestItem.textNode,
+    offset: getCaretOffsetInTextNode(bestItem.textNode, clientX)
+  };
+}
+
 function drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId) {
   if (!overlay || overlay.width === 0 || overlay.height === 0) return;
   const cssW = overlay.width / hdFactor;
@@ -315,9 +516,7 @@ function PdfPageCard({
         textLayerTaskRef.current = tl;
         textPromise = tl.render().then(() => {
           if (cancelled || !textLayerRef.current) return;
-          const endDiv = document.createElement('div');
-          endDiv.className = 'endOfContent';
-          textLayerRef.current.append(endDiv);
+          normalizeTextLayerOrder(textLayerRef.current);
           const hasText = (tl.textContentItemsStr || []).some((s) => s && s.trim().length > 0);
           setPageHasText(hasText);
         });
@@ -388,6 +587,10 @@ function PdfPageCard({
           ref={textLayerRef}
           className={`pdf-text-layer textLayer ${tool === 'copy' ? '' : 'is-disabled'}`}
           style={{ zIndex: tool === 'copy' ? 3 : 1 }}
+          onMouseDown={(e) => {
+            if (tool !== 'copy' || e.button !== 0 || e.detail > 1) return;
+            e.preventDefault();
+          }}
           onPointerDown={(e) => {
             if (tool !== 'copy') return;
             if (e.target !== e.currentTarget && !e.target.classList.contains('endOfContent')) {
@@ -427,6 +630,7 @@ export default function PdfStudio({
   const [visiblePages, setVisiblePages] = useState(() => new Set([1, 2, 3, 4]));
   const [selectedPdfText, setSelectedPdfText] = useState('');
   const [copiedFeedback, setCopiedFeedback] = useState(false);
+  const [autoCopy, setAutoCopy] = useState(true);
 
   const stageViewportRef = useRef(null);
   const pageElsRef = useRef({});
@@ -434,7 +638,18 @@ export default function PdfStudio({
   const pdfDocRef = useRef(null);
   const drawingRef = useRef(null);
   const pointerDraggingSelRef = useRef(false);
+  const dragSelRef = useRef(null);
   const lastSelectionRef = useRef('');
+  const toolRef = useRef(tool);
+  const autoCopyRef = useRef(autoCopy);
+
+  useEffect(() => {
+    toolRef.current = tool;
+  }, [tool]);
+
+  useEffect(() => {
+    autoCopyRef.current = autoCopy;
+  }, [autoCopy]);
 
   useEffect(() => {
     const syncSelection = () => {
@@ -459,14 +674,71 @@ export default function PdfStudio({
     };
 
     const onPointerDownDoc = (e) => {
-      if (stageViewportRef.current?.contains(e.target)) {
-        pointerDraggingSelRef.current = true;
+      const root = stageViewportRef.current;
+      if (!root?.contains(e.target)) return;
+      pointerDraggingSelRef.current = true;
+      if (
+        toolRef.current === 'copy' &&
+        e.button === 0 &&
+        e.detail <= 1 &&
+        e.pointerType !== 'touch' &&
+        e.target?.closest?.('.pdf-text-layer:not(.is-disabled)')
+      ) {
+        const anchor = findTextCaretAtPoint(root, e.clientX, e.clientY);
+        if (anchor) {
+          dragSelRef.current = { anchor, startX: e.clientX, startY: e.clientY, moved: false };
+          const sel = window.getSelection();
+          if (sel && typeof sel.setBaseAndExtent === 'function') {
+            try {
+              sel.setBaseAndExtent(anchor.node, anchor.offset, anchor.node, anchor.offset);
+            } catch {
+              // Ignore
+            }
+          }
+        }
       }
     };
+
+    const onPointerMoveDoc = (e) => {
+      const drag = dragSelRef.current;
+      const root = stageViewportRef.current;
+      if (!drag || !root) return;
+      if ((e.buttons & 1) === 0) return;
+      if (!drag.moved) {
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 3) return;
+        drag.moved = true;
+      }
+      const focus = findTextCaretAtPoint(root, e.clientX, e.clientY);
+      if (!focus) return;
+      const sel = window.getSelection();
+      if (sel && typeof sel.setBaseAndExtent === 'function') {
+        try {
+          sel.setBaseAndExtent(drag.anchor.node, drag.anchor.offset, focus.node, focus.offset);
+        } catch {
+          // Ignore detached node edge case during zoom
+        }
+      }
+    };
+
     const onPointerEndDoc = () => {
+      const hadCustomDrag = Boolean(dragSelRef.current?.moved);
+      dragSelRef.current = null;
       if (pointerDraggingSelRef.current) {
         pointerDraggingSelRef.current = false;
-        requestAnimationFrame(syncSelection);
+        requestAnimationFrame(async () => {
+          syncSelection();
+          if (hadCustomDrag && autoCopyRef.current && toolRef.current === 'copy') {
+            const text = window.getSelection()?.toString() || '';
+            if (text.trim()) {
+              const ok = await copyStringToClipboard(text);
+              if (ok) {
+                setCopiedFeedback(true);
+                setTimeout(() => setCopiedFeedback(false), 1600);
+                onNotify(`Auto-copied ${text.trim().length} characters`);
+              }
+            }
+          }
+        });
       } else {
         requestAnimationFrame(syncSelection);
       }
@@ -481,6 +753,7 @@ export default function PdfStudio({
     };
 
     document.addEventListener('pointerdown', onPointerDownDoc);
+    window.addEventListener('pointermove', onPointerMoveDoc);
     window.addEventListener('pointerup', onPointerEndDoc);
     window.addEventListener('keyup', onPointerEndDoc);
     window.addEventListener('touchend', onPointerEndDoc);
@@ -488,6 +761,7 @@ export default function PdfStudio({
     document.addEventListener('copy', onNativeCopy);
     return () => {
       document.removeEventListener('pointerdown', onPointerDownDoc);
+      window.removeEventListener('pointermove', onPointerMoveDoc);
       window.removeEventListener('pointerup', onPointerEndDoc);
       window.removeEventListener('keyup', onPointerEndDoc);
       window.removeEventListener('touchend', onPointerEndDoc);
@@ -1197,6 +1471,15 @@ export default function PdfStudio({
           >
             {copiedFeedback ? <Check size={14} /> : <Copy size={14} />}
             <span>{copiedFeedback ? 'Copied' : selectedPdfText.trim() ? 'Copy Selected' : 'Copy Page'}</span>
+          </button>
+          <button
+            className={`btn ${autoCopy ? 'active-tool' : ''}`}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setAutoCopy((v) => !v)}
+            title="Automatically copy text when finishing a drag selection"
+            style={{ padding: '6px 9px', fontSize: 11.5 }}
+          >
+            <span>Auto-Copy</span>
           </button>
           {onOpenInDocs && (
             <button
