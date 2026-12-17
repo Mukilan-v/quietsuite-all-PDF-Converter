@@ -17,9 +17,9 @@ import {
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
 export const QUALITY_PRESETS = {
-  standard: { label: 'Standard (150 DPI)', dpi: 150, pdfScale: 2.0, imgQuality: 0.9, docScale: 1 },
-  high: { label: 'High Print (220 DPI)', dpi: 220, pdfScale: 3.0, imgQuality: 0.96, docScale: 1.25 },
-  ultra: { label: 'Ultra Studio (300 DPI)', dpi: 300, pdfScale: 4.0, imgQuality: 0.99, docScale: 1.5 }
+  standard: { label: 'Standard (150 DPI)', dpi: 150, pdfScale: 2.0, imgQuality: 0.92, docScale: 1.25 },
+  high: { label: 'High Print (220 DPI)', dpi: 220, pdfScale: 3.0, imgQuality: 0.96, docScale: 1.65 },
+  ultra: { label: 'Ultra Studio (300 DPI)', dpi: 300, pdfScale: 4.0, imgQuality: 0.99, docScale: 2.1 }
 };
 
 // 1. PDF -> WORD (.docx) with heading, bold/italic detection, and scanned-page image fallback

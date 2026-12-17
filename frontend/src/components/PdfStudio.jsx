@@ -50,6 +50,225 @@ function hexToRgbTuple(hex) {
   return rgb(isNaN(r) ? 0 : r, isNaN(g) ? 0 : g, isNaN(b) ? 0 : b);
 }
 
+function getHdScale() {
+  return Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+}
+
+function drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId) {
+  if (!overlay || overlay.width === 0 || overlay.height === 0) return;
+  const cssW = overlay.width / hdFactor;
+  const cssH = overlay.height / hdFactor;
+  const ctx = overlay.getContext('2d');
+  ctx.save();
+  ctx.setTransform(hdFactor, 0, 0, hdFactor, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  for (const ann of list) {
+    ctx.save();
+    if (ann.type === 'text') {
+      const pxSize = ann.fontSize * zoom;
+      ctx.font = `600 ${pxSize}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = ann.color;
+      ctx.fillText(ann.text, ann.nx * cssW, ann.ny * cssH);
+      if (ann.id === selectedAnnId) {
+        const w = ctx.measureText(ann.text).width;
+        ctx.strokeStyle = '#3b638f';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(ann.nx * cssW - 4, ann.ny * cssH - pxSize, w + 8, pxSize + 8);
+      }
+    } else if (ann.type === 'path' || ann.type === 'highlight') {
+      ctx.strokeStyle = ann.color;
+      ctx.lineWidth = (ann.type === 'highlight' ? ann.width * 4 : ann.width) * zoom;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (ann.type === 'highlight') ctx.globalAlpha = 0.35;
+      ctx.beginPath();
+      ann.points.forEach((pt, i) => {
+        const x = pt.x * cssW;
+        const y = pt.y * cssH;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      if (ann.id === selectedAnnId && ann.points.length) {
+        ctx.globalAlpha = 1;
+        const xs = ann.points.map((p) => p.x * cssW);
+        const ys = ann.points.map((p) => p.y * cssH);
+        const minX = Math.min(...xs) - 6;
+        const minY = Math.min(...ys) - 6;
+        ctx.strokeStyle = '#3b638f';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(minX, minY, Math.max(...xs) - minX + 6, Math.max(...ys) - minY + 6);
+      }
+    } else if (ann.type === 'rect') {
+      ctx.fillStyle = ann.fill ? ann.color : 'transparent';
+      ctx.strokeStyle = ann.color;
+      ctx.lineWidth = 2 * zoom;
+      const x = ann.nx * cssW;
+      const y = ann.ny * cssH;
+      const w = ann.nw * cssW;
+      const h = ann.nh * cssH;
+      if (ann.fill) ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      if (ann.id === selectedAnnId) {
+        ctx.strokeStyle = '#3b638f';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(Math.min(x, x + w) - 4, Math.min(y, y + h) - 4, Math.abs(w) + 8, Math.abs(h) + 8);
+      }
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function PdfPageCard({
+  doc,
+  meta,
+  pageNum,
+  totalPages,
+  zoom,
+  pdfBytes,
+  shouldRender,
+  list,
+  selectedAnnId,
+  tool,
+  registerEl,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp
+}) {
+  const [boxSize, setBoxSize] = useState({ width: Math.round(595 * zoom), height: Math.round(842 * zoom) });
+  const baseCanvasRef = useRef(null);
+  const overlayCanvasRef = useRef(null);
+  const renderTaskRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const measureAndRender = async () => {
+      if (!doc || !meta) return;
+      const page = await doc.getPage(meta.origIndex + 1);
+      if (cancelled) return;
+
+      const cssViewport = page.getViewport({ scale: zoom, rotation: (page.rotate + meta.rotation) % 360 });
+      const cssW = Math.max(1, Math.round(cssViewport.width));
+      const cssH = Math.max(1, Math.round(cssViewport.height));
+      setBoxSize({ width: cssW, height: cssH });
+
+      const canvas = baseCanvasRef.current;
+      const overlay = overlayCanvasRef.current;
+      if (!canvas || !overlay) return;
+
+      if (!shouldRender) {
+        if (renderTaskRef.current) {
+          try {
+            renderTaskRef.current.cancel();
+          } catch {
+            // Ignore cancel
+          }
+        }
+        canvas.width = 0;
+        canvas.height = 0;
+        overlay.width = 0;
+        overlay.height = 0;
+        return;
+      }
+
+      const hdFactor = getHdScale();
+      const hdViewport = page.getViewport({
+        scale: zoom * hdFactor,
+        rotation: (page.rotate + meta.rotation) % 360
+      });
+
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // Ignore cancel
+        }
+      }
+
+      canvas.width = Math.round(cssW * hdFactor);
+      canvas.height = Math.round(cssH * hdFactor);
+      canvas.style.width = `${cssW}px`;
+      canvas.style.height = `${cssH}px`;
+
+      overlay.width = canvas.width;
+      overlay.height = canvas.height;
+      overlay.style.width = `${cssW}px`;
+      overlay.style.height = `${cssH}px`;
+
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const task = page.render({ canvasContext: ctx, viewport: hdViewport });
+      renderTaskRef.current = task;
+      try {
+        await task.promise;
+        if (!cancelled) {
+          drawPageAnnotations(overlay, list, zoom, hdFactor, selectedAnnId);
+        }
+      } catch (err) {
+        if (err?.name !== 'RenderingCancelledException') {
+          // Ignore fast-scroll cancellation
+        }
+      }
+    };
+
+    measureAndRender();
+    return () => {
+      cancelled = true;
+      if (renderTaskRef.current) {
+        try {
+          renderTaskRef.current.cancel();
+        } catch {
+          // Ignore cancel
+        }
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc, meta.origIndex, meta.rotation, zoom, pdfBytes, shouldRender]);
+
+  useEffect(() => {
+    if (!shouldRender) return;
+    drawPageAnnotations(overlayCanvasRef.current, list, zoom, getHdScale(), selectedAnnId);
+  }, [list, selectedAnnId, zoom, shouldRender, boxSize]);
+
+  return (
+    <div
+      className="pdf-page-slot"
+      data-page-num={pageNum}
+      ref={(el) => registerEl(pageNum, el)}
+    >
+      <div className="pdf-page-badge">
+        Page {pageNum} of {totalPages}
+      </div>
+      <div
+        className="pdf-stage-wrap"
+        style={{ width: boxSize.width, height: boxSize.height }}
+      >
+        <canvas ref={baseCanvasRef} style={{ display: 'block' }} />
+        <canvas
+          ref={overlayCanvasRef}
+          onPointerDown={(e) => onPointerDown(pageNum, e, overlayCanvasRef.current)}
+          onPointerMove={(e) => onPointerMove(e)}
+          onPointerUp={onPointerUp}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            cursor: tool === 'select' ? 'default' : 'crosshair',
+            touchAction: tool === 'select' ? 'pan-y pinch-zoom' : 'none'
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export default function PdfStudio({
   incomingFile,
   onClearIncoming,
@@ -73,12 +292,13 @@ export default function PdfStudio({
   const [pageOrder, setPageOrder] = useState([]); // [{ origIndex, rotation }]
   const [serverInspect, setServerInspect] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [visiblePages, setVisiblePages] = useState(() => new Set([1, 2, 3, 4]));
 
-  const baseCanvasRef = useRef(null);
-  const overlayCanvasRef = useRef(null);
+  const stageViewportRef = useRef(null);
+  const pageElsRef = useRef({});
+  const suppressScrollSyncUntilRef = useRef(0);
   const pdfDocRef = useRef(null);
   const drawingRef = useRef(null);
-  const renderTaskRef = useRef(null);
 
   const loadPdfFromBytes = async (bytes, name, existingId = null) => {
     try {
@@ -97,9 +317,11 @@ export default function PdfStudio({
         }))
       );
       setCurrentPage(1);
+      setVisiblePages(new Set([1, 2, 3, 4]));
       setAnnotations({});
       setSelectedAnnId(null);
       setServerInspect(null);
+      if (stageViewportRef.current) stageViewportRef.current.scrollTop = 0;
     } catch (err) {
       onNotify(`Failed to open PDF: ${err.message}`);
     }
@@ -149,54 +371,41 @@ export default function PdfStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [incomingFile]);
 
-  // Render active page whenever page, zoom, or pageOrder changes
+  // Observe visible pages inside the continuous vertical scroll viewport
   useEffect(() => {
-    let cancelled = false;
-    const renderActivePage = async () => {
-      const doc = pdfDocRef.current;
-      const canvas = baseCanvasRef.current;
-      const overlay = overlayCanvasRef.current;
-      if (!doc || !canvas || !overlay || pageOrder.length === 0) return;
+    const root = stageViewportRef.current;
+    if (!root || pageOrder.length === 0) return;
 
-      const meta = pageOrder[currentPage - 1];
-      if (!meta) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        setVisiblePages((prev) => {
+          const next = new Set(prev);
+          let changed = false;
+          for (const entry of entries) {
+            const pNum = Number(entry.target.getAttribute('data-page-num'));
+            if (!pNum) continue;
+            if (entry.isIntersecting) {
+              if (!next.has(pNum)) {
+                next.add(pNum);
+                changed = true;
+              }
+            } else if (next.has(pNum)) {
+              next.delete(pNum);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+      { root, rootMargin: '900px 0px', threshold: 0.01 }
+    );
 
-      if (renderTaskRef.current) {
-        try {
-          renderTaskRef.current.cancel();
-        } catch {
-          // Ignore already completed task
-        }
-      }
+    Object.values(pageElsRef.current).forEach((el) => {
+      if (el) io.observe(el);
+    });
 
-      const page = await doc.getPage(meta.origIndex + 1);
-      if (cancelled) return;
-      const viewport = page.getViewport({ scale: zoom, rotation: (page.rotate + meta.rotation) % 360 });
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      overlay.width = viewport.width;
-      overlay.height = viewport.height;
-
-      const ctx = canvas.getContext('2d');
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const task = page.render({ canvasContext: ctx, viewport });
-      renderTaskRef.current = task;
-      try {
-        await task.promise;
-        if (!cancelled) drawAnnotationsOverlay();
-      } catch (err) {
-        if (err?.name !== 'RenderingCancelledException') {
-          // Ignore cancel errors on fast page switches
-        }
-      }
-    };
-
-    renderActivePage();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentPage, zoom, pageOrder, pdfBytes]);
+    return () => io.disconnect();
+  }, [pageOrder, zoom, pdfBytes]);
 
   useEffect(() => {
     const onKeyDown = (e) => {
@@ -213,94 +422,56 @@ export default function PdfStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAnnId, currentPage]);
 
-  useEffect(() => {
-    drawAnnotationsOverlay();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [annotations, selectedAnnId, currentPage, zoom]);
-
-  const drawAnnotationsOverlay = () => {
-    const overlay = overlayCanvasRef.current;
-    if (!overlay) return;
-    const ctx = overlay.getContext('2d');
-    ctx.clearRect(0, 0, overlay.width, overlay.height);
-    const list = annotations[currentPage] || [];
-
-    for (const ann of list) {
-      ctx.save();
-      if (ann.type === 'text') {
-        const pxSize = ann.fontSize * zoom;
-        ctx.font = `600 ${pxSize}px "Plus Jakarta Sans", sans-serif`;
-        ctx.fillStyle = ann.color;
-        ctx.fillText(ann.text, ann.nx * overlay.width, ann.ny * overlay.height);
-        if (ann.id === selectedAnnId) {
-          const w = ctx.measureText(ann.text).width;
-          ctx.strokeStyle = '#3b638f';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.strokeRect(
-            ann.nx * overlay.width - 4,
-            ann.ny * overlay.height - pxSize,
-            w + 8,
-            pxSize + 8
-          );
-        }
-      } else if (ann.type === 'path' || ann.type === 'highlight') {
-        ctx.strokeStyle = ann.color;
-        ctx.lineWidth = (ann.type === 'highlight' ? ann.width * 4 : ann.width) * zoom;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        if (ann.type === 'highlight') ctx.globalAlpha = 0.35;
-        ctx.beginPath();
-        ann.points.forEach((pt, i) => {
-          const x = pt.x * overlay.width;
-          const y = pt.y * overlay.height;
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-        if (ann.id === selectedAnnId && ann.points.length) {
-          ctx.globalAlpha = 1;
-          const xs = ann.points.map((p) => p.x * overlay.width);
-          const ys = ann.points.map((p) => p.y * overlay.height);
-          const minX = Math.min(...xs) - 6;
-          const minY = Math.min(...ys) - 6;
-          ctx.strokeStyle = '#3b638f';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.strokeRect(minX, minY, Math.max(...xs) - minX + 6, Math.max(...ys) - minY + 6);
-        }
-      } else if (ann.type === 'rect') {
-        ctx.fillStyle = ann.fill ? ann.color : 'transparent';
-        ctx.strokeStyle = ann.color;
-        ctx.lineWidth = 2 * zoom;
-        const x = ann.nx * overlay.width;
-        const y = ann.ny * overlay.height;
-        const w = ann.nw * overlay.width;
-        const h = ann.nh * overlay.height;
-        if (ann.fill) ctx.fillRect(x, y, w, h);
-        ctx.strokeRect(x, y, w, h);
-        if (ann.id === selectedAnnId) {
-          ctx.strokeStyle = '#3b638f';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.strokeRect(Math.min(x, x + w) - 4, Math.min(y, y + h) - 4, Math.abs(w) + 8, Math.abs(h) + 8);
-        }
-      }
-      ctx.restore();
-    }
+  const registerPageEl = (pageNum, el) => {
+    if (el) pageElsRef.current[pageNum] = el;
+    else delete pageElsRef.current[pageNum];
   };
 
-  const getNormCoords = (e) => {
-    const rect = overlayCanvasRef.current.getBoundingClientRect();
+  const scrollToPage = (pageNum) => {
+    suppressScrollSyncUntilRef.current = Date.now() + 500;
+    setCurrentPage(pageNum);
+    setVisiblePages((prev) => {
+      const next = new Set(prev);
+      next.add(pageNum);
+      if (pageNum > 1) next.add(pageNum - 1);
+      if (pageNum < pageOrder.length) next.add(pageNum + 1);
+      return next;
+    });
+    pageElsRef.current[pageNum]?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleStageScroll = () => {
+    if (Date.now() < suppressScrollSyncUntilRef.current) return;
+    const root = stageViewportRef.current;
+    if (!root) return;
+    const midY = root.scrollTop + root.clientHeight * 0.42;
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    for (let i = 1; i <= pageOrder.length; i++) {
+      const el = pageElsRef.current[i];
+      if (!el) continue;
+      const center = el.offsetTop + el.offsetHeight * 0.5;
+      const dist = Math.abs(center - midY);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = i;
+      }
+    }
+    if (bestPage !== currentPage) setCurrentPage(bestPage);
+  };
+
+  const getNormCoords = (e, canvasEl) => {
+    const rect = canvasEl.getBoundingClientRect();
     return {
-      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+      x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)))
     };
   };
 
-  const handlePointerDown = (e) => {
-    if (!overlayCanvasRef.current) return;
-    const pt = getNormCoords(e);
+  const handlePointerDown = (pageNum, e, canvasEl) => {
+    if (!canvasEl) return;
+    if (pageNum !== currentPage) setCurrentPage(pageNum);
+    const pt = getNormCoords(e, canvasEl);
 
     if (tool === 'text') {
       const id = `ann-${Date.now()}`;
@@ -315,7 +486,7 @@ export default function PdfStudio({
       };
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: [...(prev[currentPage] || []), nextAnn]
+        [pageNum]: [...(prev[pageNum] || []), nextAnn]
       }));
       setSelectedAnnId(id);
       return;
@@ -325,6 +496,8 @@ export default function PdfStudio({
       const id = `ann-${Date.now()}`;
       drawingRef.current = {
         id,
+        pageNum,
+        canvasEl,
         type: tool === 'highlight' ? 'highlight' : 'path',
         color: tool === 'highlight' ? '#facc15' : color,
         width: strokeWidth,
@@ -332,7 +505,7 @@ export default function PdfStudio({
       };
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: [...(prev[currentPage] || []), drawingRef.current]
+        [pageNum]: [...(prev[pageNum] || []), drawingRef.current]
       }));
       return;
     }
@@ -341,6 +514,8 @@ export default function PdfStudio({
       const id = `ann-${Date.now()}`;
       drawingRef.current = {
         id,
+        pageNum,
+        canvasEl,
         type: 'rect',
         nx: pt.x,
         ny: pt.y,
@@ -351,13 +526,13 @@ export default function PdfStudio({
       };
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: [...(prev[currentPage] || []), drawingRef.current]
+        [pageNum]: [...(prev[pageNum] || []), drawingRef.current]
       }));
       return;
     }
 
     if (tool === 'select') {
-      const list = annotations[currentPage] || [];
+      const list = annotations[pageNum] || [];
       const hit = [...list].reverse().find((ann) => {
         if (ann.type === 'text') {
           return pt.x >= ann.nx - 0.02 && pt.x <= ann.nx + 0.3 && pt.y >= ann.ny - 0.06 && pt.y <= ann.ny + 0.02;
@@ -384,6 +559,8 @@ export default function PdfStudio({
       setSelectedAnnId(hit ? hit.id : null);
       if (hit) {
         drawingRef.current = {
+          pageNum,
+          canvasEl,
           draggingId: hit.id,
           startPt: pt,
           origX: hit.nx,
@@ -396,15 +573,16 @@ export default function PdfStudio({
 
   const handlePointerMove = (e) => {
     const active = drawingRef.current;
-    if (!active) return;
-    const pt = getNormCoords(e);
+    if (!active || !active.canvasEl) return;
+    const targetPage = active.pageNum || currentPage;
+    const pt = getNormCoords(e, active.canvasEl);
 
     if (active.draggingId) {
       const dx = pt.x - active.startPt.x;
       const dy = pt.y - active.startPt.y;
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: (prev[currentPage] || []).map((a) => {
+        [targetPage]: (prev[targetPage] || []).map((a) => {
           if (a.id !== active.draggingId) return a;
           if (active.origPoints) {
             return { ...a, points: active.origPoints.map((p) => ({ x: p.x + dx, y: p.y + dy })) };
@@ -419,14 +597,14 @@ export default function PdfStudio({
       active.points = [...active.points, pt];
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: (prev[currentPage] || []).map((a) => (a.id === active.id ? { ...active } : a))
+        [targetPage]: (prev[targetPage] || []).map((a) => (a.id === active.id ? { ...active } : a))
       }));
     } else if (active.type === 'rect') {
       active.nw = pt.x - active.nx;
       active.nh = pt.y - active.ny;
       setAnnotations((prev) => ({
         ...prev,
-        [currentPage]: (prev[currentPage] || []).map((a) => (a.id === active.id ? { ...active } : a))
+        [targetPage]: (prev[targetPage] || []).map((a) => (a.id === active.id ? { ...active } : a))
       }));
     }
   };
@@ -852,7 +1030,7 @@ export default function PdfStudio({
               <div
                 key={`${p.origIndex}-${idx}`}
                 className={`pdf-thumb-item ${currentPage === idx + 1 ? 'active' : ''}`}
-                onClick={() => setCurrentPage(idx + 1)}
+                onClick={() => scrollToPage(idx + 1)}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 700 }}>
                   <span>Page {idx + 1}</span>
@@ -881,22 +1059,35 @@ export default function PdfStudio({
           </div>
         </aside>
 
-        {/* PDF Stage */}
-        <main className="stage-viewport">
-          <div className="pdf-stage-wrap">
-            <canvas ref={baseCanvasRef} style={{ display: 'block' }} />
-            <canvas
-              ref={overlayCanvasRef}
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
-              style={{
-                position: 'absolute',
-                inset: 0,
-                cursor: tool === 'select' ? 'move' : 'crosshair',
-                touchAction: 'none'
-              }}
-            />
+        {/* PDF Stage (HD Continuous Vertical Scroll) */}
+        <main
+          ref={stageViewportRef}
+          onScroll={handleStageScroll}
+          className="stage-viewport pdf-continuous"
+        >
+          <div className="pdf-continuous-stack">
+            {pageOrder.map((meta, idx) => {
+              const pNum = idx + 1;
+              return (
+                <PdfPageCard
+                  key={`${meta.origIndex}-${idx}`}
+                  doc={pdfDocRef.current}
+                  meta={meta}
+                  pageNum={pNum}
+                  totalPages={pageOrder.length}
+                  zoom={zoom}
+                  pdfBytes={pdfBytes}
+                  shouldRender={visiblePages.has(pNum) || pNum === currentPage}
+                  list={annotations[pNum] || []}
+                  selectedAnnId={selectedAnnId}
+                  tool={tool}
+                  registerEl={registerPageEl}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                />
+              );
+            })}
           </div>
         </main>
 
