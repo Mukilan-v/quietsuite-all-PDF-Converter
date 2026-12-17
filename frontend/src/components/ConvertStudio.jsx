@@ -28,6 +28,7 @@ import {
   convertPdfToImages,
   convertPdfToWord,
   parseDocxToHtml,
+  parseDocxToHtmlWithMeta,
   renderHtmlToPageImages,
   resizeAndAdjustImageKb,
   resizeAndAdjustPdfKb,
@@ -326,8 +327,11 @@ export default function ConvertStudio({
       } else if (mode === 'word-to-pdf' || mode === 'word-to-image') {
         const lower = first.name.toLowerCase();
         let html = '';
+        let skippedExts = [];
         if (lower.endsWith('.docx')) {
-          html = await parseDocxToHtml(await first.file.arrayBuffer());
+          const parsed = await parseDocxToHtmlWithMeta(await first.file.arrayBuffer());
+          html = parsed.html;
+          skippedExts = parsed.skippedExts || [];
         } else {
           const text = await first.file.text();
           if (lower.endsWith('.html')) {
@@ -350,6 +354,7 @@ export default function ConvertStudio({
         if (mode === 'word-to-pdf') {
           const outPdf = await convertHtmlToPdfWithMeta(html, qualityPreset);
           const blob = new Blob([outPdf.bytes], { type: 'application/pdf' });
+          const skipNote = skippedExts.length ? ` • Skipped unsupported: ${skippedExts.join(', ')}` : '';
           outputItems = [
             {
               id: `res-${Date.now()}`,
@@ -359,7 +364,7 @@ export default function ConvertStudio({
               blob,
               bytes: outPdf.bytes,
               sizeBytes: blob.size,
-              subtitle: `Document → PDF • ${outPdf.pageCount} page(s) • ${preset.label}`
+              subtitle: `Document → PDF • ${outPdf.pageCount} page(s) • ${preset.label}${skipNote}`
             }
           ];
           doneMessage = `Converted ${first.name} (${outPdf.pageCount} page(s)) to PDF & auto-saved to browser`;

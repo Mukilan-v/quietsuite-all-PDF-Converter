@@ -341,6 +341,10 @@ function sanitizeXmlString(xml) {
   return String(xml || '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
 }
 
+function expandSelfClosingXmlTags(xml) {
+  return String(xml || '').replace(/<([A-Za-z0-9_:-]+)(\s[^>]*?)?\s*\/>/g, '<$1$2></$1>');
+}
+
 function findBytesPattern(haystack, needle, start = 0) {
   outer: for (let i = start; i <= haystack.length - needle.length; i++) {
     for (let j = 0; j < needle.length; j++) {
@@ -351,10 +355,26 @@ function findBytesPattern(haystack, needle, start = 0) {
   return -1;
 }
 
+function wrapDibAsBmp(dibBytes) {
+  if (!dibBytes || dibBytes.length < 40) return null;
+  const dv = new DataView(dibBytes.buffer, dibBytes.byteOffset, dibBytes.byteLength);
+  const hdrSize = dv.getUint32(0, true);
+  if (hdrSize < 12 || hdrSize > 124) return null;
+  const totalSize = 14 + dibBytes.length;
+  const bmp = new Uint8Array(totalSize);
+  const bdv = new DataView(bmp.buffer);
+  bmp[0] = 0x42; // 'B'
+  bmp[1] = 0x4d; // 'M'
+  bdv.setUint32(2, totalSize, true);
+  bdv.setUint32(10, 14 + hdrSize, true);
+  bmp.set(dibBytes, 14);
+  return bmp;
+}
+
 function extractBitmapFromMetafile(bytes) {
   if (!bytes || bytes.length < 32) return null;
 
-  // 1. Embedded PNG inside EMF/WMF
+  // 1. Embedded PNG inside EMF/WMF/EMF+
   const pngHdr = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   const pngEnd = [0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
   const pStart = findBytesPattern(bytes, pngHdr);
@@ -364,7 +384,7 @@ function extractBitmapFromMetafile(bytes) {
     return { mime: 'image/png', bytes: slice };
   }
 
-  // 2. Embedded JPEG inside EMF/WMF
+  // 2. Embedded JPEG inside EMF/WMF/EMF+
   for (let i = 0; i < bytes.length - 4; i++) {
     if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff && bytes[i + 3] >= 0xc0) {
       for (let j = bytes.length - 2; j > i + 4; j--) {
@@ -375,7 +395,7 @@ function extractBitmapFromMetafile(bytes) {
     }
   }
 
-  // 3. EMF EMR_STRETCHDIBITS (type 81) embedded DIB -> wrap in BMP header
+  // 3. EMF DIB records: EMR_BITBLT (76), EMR_STRETCHBLT (77), EMR_STRETCHDIBITS (81)
   if (bytes.length > 88 && bytes[0] === 0x01 && bytes[1] === 0x00 && bytes[2] === 0x00 && bytes[3] === 0x00) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let pos = 0;
@@ -384,17 +404,22 @@ function extractBitmapFromMetafile(bytes) {
       const recType = dv.getUint32(pos, true);
       const recSize = dv.getUint32(pos + 4, true);
       if (recSize < 8 || pos + recSize > bytes.length) break;
+
+      let dibOffsets = null;
       if (recType === 81 && recSize >= 80) {
-        const offBmi = dv.getUint32(pos + 48, true);
-        const cbBmi = dv.getUint32(pos + 52, true);
-        const offBits = dv.getUint32(pos + 56, true);
-        const cbBits = dv.getUint32(pos + 60, true);
+        dibOffsets = [dv.getUint32(pos + 48, true), dv.getUint32(pos + 52, true), dv.getUint32(pos + 56, true), dv.getUint32(pos + 60, true)];
+      } else if ((recType === 76 || recType === 77) && recSize >= 100) {
+        dibOffsets = [dv.getUint32(pos + 84, true), dv.getUint32(pos + 88, true), dv.getUint32(pos + 92, true), dv.getUint32(pos + 96, true)];
+      }
+
+      if (dibOffsets) {
+        const [offBmi, cbBmi, offBits, cbBits] = dibOffsets;
         if (cbBmi >= 40 && cbBits > 0 && offBmi + cbBmi <= recSize && offBits + cbBits <= recSize) {
           const totalSize = 14 + cbBmi + cbBits;
           const bmp = new Uint8Array(totalSize);
           const bdv = new DataView(bmp.buffer);
-          bmp[0] = 0x42; // 'B'
-          bmp[1] = 0x4d; // 'M'
+          bmp[0] = 0x42;
+          bmp[1] = 0x4d;
           bdv.setUint32(2, totalSize, true);
           bdv.setUint32(10, 14 + cbBmi, true);
           bmp.set(bytes.subarray(pos + offBmi, pos + offBmi + cbBmi), 14);
@@ -402,8 +427,33 @@ function extractBitmapFromMetafile(bytes) {
           if (!bestBmp || bmp.length > bestBmp.length) bestBmp = bmp;
         }
       }
-      if (recType === 14) break; // EMR_EOF
+      if (recType === 14) break;
       pos += recSize;
+    }
+    if (bestBmp) return { mime: 'image/bmp', bytes: bestBmp };
+  }
+
+  // 4. WMF DIB records: META_STRETCHDIB (0x0F43) / META_DIBSTRETCHBLT (0x0B41)
+  const wmfStart =
+    bytes.length > 22 && bytes[0] === 0xd7 && bytes[1] === 0xcd && bytes[2] === 0xc6 && bytes[3] === 0x9a ? 22 : 0;
+  if (bytes.length > wmfStart + 18) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let pos = wmfStart + 18;
+    let bestBmp = null;
+    while (pos + 6 <= bytes.length) {
+      const words = dv.getUint32(pos, true);
+      const fn = dv.getUint16(pos + 4, true);
+      const recBytes = words * 2;
+      if (recBytes < 6 || pos + recBytes > bytes.length) break;
+      if (fn === 0x0f43 && recBytes >= 28) {
+        const bmp = wrapDibAsBmp(bytes.subarray(pos + 28, pos + recBytes));
+        if (bmp && (!bestBmp || bmp.length > bestBmp.length)) bestBmp = bmp;
+      } else if (fn === 0x0b41 && recBytes >= 26) {
+        const bmp = wrapDibAsBmp(bytes.subarray(pos + 26, pos + recBytes));
+        if (bmp && (!bestBmp || bmp.length > bestBmp.length)) bestBmp = bmp;
+      }
+      if (fn === 0x0000) break;
+      pos += recBytes;
     }
     if (bestBmp) return { mime: 'image/bmp', bytes: bestBmp };
   }
@@ -411,15 +461,136 @@ function extractBitmapFromMetafile(bytes) {
   return null;
 }
 
+function extractOleStreams(oleBytes) {
+  const streams = [];
+  if (!oleBytes || oleBytes.length < 512) return streams;
+  if (oleBytes[0] !== 0xd0 || oleBytes[1] !== 0xcf || oleBytes[2] !== 0x11 || oleBytes[3] !== 0xe0) return streams;
+
+  const dv = new DataView(oleBytes.buffer, oleBytes.byteOffset, oleBytes.byteLength);
+  const sectorShift = dv.getUint16(30, true);
+  const sectorSize = 1 << (sectorShift || 9);
+  const miniSectorSize = 1 << (dv.getUint16(32, true) || 6);
+  const firstDirSec = dv.getInt32(48, true);
+  const miniCutoff = dv.getUint32(56, true) || 4096;
+  const firstMiniFatSec = dv.getInt32(60, true);
+
+  const sectorOffset = (sec) => 512 + sec * sectorSize;
+  const fat = [];
+  for (let i = 0; i < 109; i++) {
+    const fSec = dv.getInt32(76 + i * 4, true);
+    if (fSec < 0) break;
+    const off = sectorOffset(fSec);
+    if (off + sectorSize > oleBytes.length) break;
+    for (let j = 0; j < sectorSize / 4; j++) {
+      fat.push(dv.getInt32(off + j * 4, true));
+    }
+  }
+
+  const readChain = (startSec, maxLen = 64 * 1024 * 1024) => {
+    const parts = [];
+    let cur = startSec;
+    let total = 0;
+    const seen = new Set();
+    while (cur >= 0 && cur < fat.length && !seen.has(cur) && total < maxLen) {
+      seen.add(cur);
+      const off = sectorOffset(cur);
+      if (off + sectorSize > oleBytes.length) break;
+      const chunk = oleBytes.subarray(off, off + sectorSize);
+      parts.push(chunk);
+      total += chunk.length;
+      cur = fat[cur];
+    }
+    const out = new Uint8Array(Math.min(total, maxLen));
+    let pos = 0;
+    for (const p of parts) {
+      const take = Math.min(p.length, out.length - pos);
+      out.set(p.subarray(0, take), pos);
+      pos += take;
+    }
+    return out;
+  };
+
+  const dirBytes = readChain(firstDirSec);
+  const miniFatBytes = firstMiniFatSec >= 0 ? readChain(firstMiniFatSec) : new Uint8Array(0);
+  const miniFat = [];
+  const mdv = new DataView(miniFatBytes.buffer, miniFatBytes.byteOffset, miniFatBytes.byteLength);
+  for (let i = 0; i + 4 <= miniFatBytes.length; i += 4) miniFat.push(mdv.getInt32(i, true));
+
+  let rootMiniStream = new Uint8Array(0);
+  for (let off = 0; off + 128 <= dirBytes.length; off += 128) {
+    const ddv = new DataView(dirBytes.buffer, dirBytes.byteOffset + off, 128);
+    const type = dirBytes[off + 66];
+    const startSec = ddv.getInt32(116, true);
+    const size = ddv.getUint32(120, true);
+    if (type === 5 && startSec >= 0) {
+      rootMiniStream = readChain(startSec, size || 16 * 1024 * 1024).subarray(0, size);
+      break;
+    }
+  }
+
+  for (let off = 0; off + 128 <= dirBytes.length; off += 128) {
+    const ddv = new DataView(dirBytes.buffer, dirBytes.byteOffset + off, 128);
+    const nameLen = Math.min(64, ddv.getUint16(64, true));
+    const type = dirBytes[off + 66];
+    if (type !== 2 || nameLen < 2) continue;
+    let name = '';
+    for (let i = 0; i < nameLen - 2; i += 2) {
+      name += String.fromCharCode(ddv.getUint16(i, true));
+    }
+    const startSec = ddv.getInt32(116, true);
+    const size = ddv.getUint32(120, true);
+    if (startSec < 0 || size <= 0) continue;
+
+    let data;
+    if (size < miniCutoff && rootMiniStream.length > 0) {
+      const out = new Uint8Array(size);
+      let cur = startSec;
+      let pos = 0;
+      const seen = new Set();
+      while (cur >= 0 && cur < miniFat.length && !seen.has(cur) && pos < size) {
+        seen.add(cur);
+        const mOff = cur * miniSectorSize;
+        if (mOff >= rootMiniStream.length) break;
+        const take = Math.min(miniSectorSize, size - pos, rootMiniStream.length - mOff);
+        out.set(rootMiniStream.subarray(mOff, mOff + take), pos);
+        pos += take;
+        cur = miniFat[cur];
+      }
+      data = out;
+    } else {
+      data = readChain(startSec, size).subarray(0, size);
+    }
+    streams.push({ name, bytes: data });
+  }
+  return streams;
+}
+
+function unwrapOle10NativePayload(bytes) {
+  if (!bytes || bytes.length < 24) return bytes;
+  // Scan for embedded PDF, ZIP, PNG, JPEG signature inside Ole10Native wrapper
+  const pdfIdx = findBytesPattern(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d]); // %PDF-
+  if (pdfIdx >= 0) return bytes.subarray(pdfIdx);
+  const zipIdx = findBytesPattern(bytes, [0x50, 0x4b, 0x03, 0x04]); // PK\x03\x04
+  if (zipIdx >= 0) return bytes.subarray(zipIdx);
+  return bytes;
+}
+
+async function renderEmbeddedPdfToHtml(pdfBytes) {
+  const pages = await convertPdfToImages(pdfBytes, 'image/jpeg', 'high', false);
+  return pages.map((p) => `<p><img src="${p.dataUrl}" /></p>`).join('<hr data-page-break="true" />');
+}
+
 async function extractDocxXmlToHtml(arrayBuffer) {
   const zip = await JSZip.loadAsync(arrayBuffer);
   const relMap = {};
   const fallbackMediaList = [];
+  const skippedExts = new Set();
 
-  // Map every renderable media file in word/media/* (including bitmaps embedded inside EMF/WMF)
-  const mediaFiles = zip.file(/^word[\\/]media[\\/].+/i).sort((a, b) =>
-    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
-  );
+  // Map every renderable media file in the docx package (excluding docProps thumbnails)
+  const mediaFiles = zip
+    .file(/(?:^|\/)media[\\/].+/i)
+    .filter((f) => !/^docProps\//i.test(f.name))
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   const pathToDataUrl = {};
   for (const mf of mediaFiles) {
     const cleanName = mf.name.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -435,7 +606,10 @@ async function extractDocxXmlToHtml(arrayBuffer) {
         bytes = extracted.bytes;
       }
     }
-    if (!mime) continue;
+    if (!mime) {
+      if (ext) skippedExts.add(`.${ext}`);
+      continue;
+    }
 
     const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
     pathToDataUrl[cleanName] = dataUrl;
@@ -443,11 +617,63 @@ async function extractDocxXmlToHtml(arrayBuffer) {
     fallbackMediaList.push(dataUrl);
   }
 
+  // Extract any embedded PDFs, nested .docx files, or OLE2 objects under word/embeddings/
+  const embeddedHtmlParts = [];
+  const embeddingFiles = zip
+    .file(/word[\\/]embeddings[\\/].+/i)
+    .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  for (const ef of embeddingFiles) {
+    try {
+      const raw = await ef.async('uint8array');
+      const inspectPayload = async (payload) => {
+        if (!payload || payload.length < 16) return false;
+        if (payload[0] === 0x25 && payload[1] === 0x50 && payload[2] === 0x44 && payload[3] === 0x46) {
+          embeddedHtmlParts.push(await renderEmbeddedPdfToHtml(payload));
+          return true;
+        }
+        if (payload[0] === 0x50 && payload[1] === 0x4b && payload[2] === 0x03 && payload[3] === 0x04) {
+          const nested = await extractDocxXmlToHtml(payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength));
+          if (nested.html) {
+            embeddedHtmlParts.push(nested.html);
+            return true;
+          }
+        }
+        const metaImg = extractBitmapFromMetafile(payload);
+        if (metaImg) {
+          embeddedHtmlParts.push(`<p><img src="data:${metaImg.mime};base64,${uint8ToBase64(metaImg.bytes)}" /></p>`);
+          return true;
+        }
+        return false;
+      };
+
+      let handled = await inspectPayload(raw);
+      if (!handled && raw[0] === 0xd0 && raw[1] === 0xcf && raw[2] === 0x11 && raw[3] === 0xe0) {
+        const streams = extractOleStreams(raw);
+        for (const st of streams) {
+          const unwrapped = unwrapOle10NativePayload(st.bytes);
+          if (await inspectPayload(unwrapped)) {
+            handled = true;
+            break;
+          }
+        }
+      }
+      if (!handled) {
+        const extMatch = ef.name.match(/\.([^.]+)$/i);
+        if (extMatch) skippedExts.add(`.${extMatch[1].toLowerCase()}`);
+      }
+    } catch {
+      // Skip unreadable embedding
+    }
+  }
+
   const docFile = zip.file(/^word[\\/]document\.xml$/i)[0] || zip.file(/^word[\\/]document[^/\\]*\.xml$/i)[0];
   if (!docFile) {
+    const mediaHtml = fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join('');
     return {
-      html: fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join(''),
-      fallbackMediaList
+      html: `${mediaHtml}${embeddedHtmlParts.join('<hr data-page-break="true" />')}`,
+      fallbackMediaList,
+      embeddedHtmlParts,
+      skippedExts: Array.from(skippedExts)
     };
   }
 
@@ -497,7 +723,7 @@ async function extractDocxXmlToHtml(arrayBuffer) {
   const docXml = sanitizeXmlString(await docFile.async('string'));
   let xmlDoc = domParser.parseFromString(docXml, 'application/xml');
   if (xmlDoc.getElementsByTagName('parsererror').length > 0) {
-    xmlDoc = domParser.parseFromString(docXml, 'text/html');
+    xmlDoc = domParser.parseFromString(expandSelfClosingXmlTags(docXml), 'text/html');
   }
   const body = Array.from(xmlDoc.getElementsByTagName('*')).find((el) => lnOf(el) === 'body') || xmlDoc.body || xmlDoc.documentElement;
   const parts = [];
@@ -707,10 +933,15 @@ async function extractDocxXmlToHtml(arrayBuffer) {
   };
 
   walkBlockContainer(body);
-  return { html: parts.join(''), fallbackMediaList };
+  return {
+    html: parts.join(''),
+    fallbackMediaList,
+    embeddedHtmlParts,
+    skippedExts: Array.from(skippedExts)
+  };
 }
 
-export async function parseDocxToHtml(arrayBuffer) {
+export async function parseDocxToHtmlWithMeta(arrayBuffer) {
   const headBytes = new Uint8Array(arrayBuffer.slice(0, 512));
   const isZip = headBytes[0] === 0x50 && headBytes[1] === 0x4b; // 'PK'
   if (!isZip) {
@@ -724,7 +955,7 @@ export async function parseDocxToHtml(arrayBuffer) {
     }
     const textAll = new TextDecoder('utf-8', { fatal: false }).decode(arrayBuffer);
     if (/<html[\s>]|<body[\s>]|<p[\s>]/i.test(textAll)) {
-      return textAll;
+      return { html: textAll, skippedExts: [] };
     }
     if (/^\s*\{\\rtf/i.test(textAll)) {
       const plain = textAll
@@ -733,11 +964,13 @@ export async function parseDocxToHtml(arrayBuffer) {
         .replace(/\\[a-z]+-?\d*\s?/gi, '')
         .replace(/[{}]/g, '')
         .trim();
-      return plain
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => `<p>${escapeHtml(line)}</p>`)
-        .join('') || '<p></p>';
+      const rtfHtml =
+        plain
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((line) => `<p>${escapeHtml(line)}</p>`)
+          .join('') || '<p></p>';
+      return { html: rtfHtml, skippedExts: [] };
     }
   }
 
@@ -749,11 +982,11 @@ export async function parseDocxToHtml(arrayBuffer) {
     mammothHtml = '';
   }
 
-  let xmlExtract = { html: '', fallbackMediaList: [] };
+  let xmlExtract = { html: '', fallbackMediaList: [], embeddedHtmlParts: [], skippedExts: [] };
   try {
     xmlExtract = await extractDocxXmlToHtml(arrayBuffer);
   } catch {
-    xmlExtract = { html: '', fallbackMediaList: [] };
+    xmlExtract = { html: '', fallbackMediaList: [], embeddedHtmlParts: [], skippedExts: [] };
   }
 
   const mStats = countHtmlContentStats(mammothHtml);
@@ -781,7 +1014,20 @@ export async function parseDocxToHtml(arrayBuffer) {
     }
   }
 
-  return chosen || '<p></p>';
+  if (xmlExtract.embeddedHtmlParts?.length > 0) {
+    const embHtml = xmlExtract.embeddedHtmlParts.join('<hr data-page-break="true" />');
+    chosen = chosen ? `${chosen}<hr data-page-break="true" />${embHtml}` : embHtml;
+  }
+
+  return {
+    html: chosen || '<p></p>',
+    skippedExts: xmlExtract.skippedExts || []
+  };
+}
+
+export async function parseDocxToHtml(arrayBuffer) {
+  const { html } = await parseDocxToHtmlWithMeta(arrayBuffer);
+  return html;
 }
 
 export async function renderHtmlToPageImages(html, format = 'image/png', presetKey = 'high') {
