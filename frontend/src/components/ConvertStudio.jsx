@@ -22,7 +22,7 @@ import {
 import {
   QUALITY_PRESETS,
   buildZipFromBlobs,
-  convertHtmlToPdf,
+  convertHtmlToPdfWithMeta,
   convertImageToWord,
   convertImagesToPdf,
   convertPdfToImages,
@@ -348,8 +348,8 @@ export default function ConvertStudio({
         }
 
         if (mode === 'word-to-pdf') {
-          const pdfBytes = await convertHtmlToPdf(html, qualityPreset);
-          const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+          const outPdf = await convertHtmlToPdfWithMeta(html, qualityPreset);
+          const blob = new Blob([outPdf.bytes], { type: 'application/pdf' });
           outputItems = [
             {
               id: `res-${Date.now()}`,
@@ -357,12 +357,12 @@ export default function ConvertStudio({
               kind: 'pdf',
               mimeType: 'application/pdf',
               blob,
-              bytes: pdfBytes,
+              bytes: outPdf.bytes,
               sizeBytes: blob.size,
-              subtitle: `Document → PDF • ${preset.label}`
+              subtitle: `Document → PDF • ${outPdf.pageCount} page(s) • ${preset.label}`
             }
           ];
-          doneMessage = `Converted ${first.name} to PDF & auto-saved to browser`;
+          doneMessage = `Converted ${first.name} (${outPdf.pageCount} page(s)) to PDF & auto-saved to browser`;
         } else {
           const pages = await renderHtmlToPageImages(html, imageFormat, qualityPreset);
           const ext = imageFormat === 'image/jpeg' ? 'jpg' : imageFormat === 'image/webp' ? 'webp' : 'png';

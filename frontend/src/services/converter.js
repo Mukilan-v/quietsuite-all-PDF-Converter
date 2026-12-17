@@ -288,10 +288,337 @@ export async function convertImagesToPdf(imageItems, pageSize = 'A4', options = 
   return pdfDoc.save();
 }
 
-// 4. WORD (.docx / HTML / MD) -> HIGH-RES IMAGES & PDF (tables, formatting, page numbers)
+// 4. WORD (.docx / HTML / MD) -> HIGH-RES IMAGES & PDF (tables, formatting, textboxes, VML & page breaks)
+const RENDERABLE_MEDIA_MIMES = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  svg: 'image/svg+xml'
+};
+
+function uint8ToBase64(bytes) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function getAttrLocal(el, localName) {
+  if (!el || !el.attributes) return '';
+  for (const attr of el.attributes) {
+    const ln = attr.localName || attr.name.split(':').pop();
+    if (ln === localName) return attr.value || '';
+  }
+  return '';
+}
+
+function countHtmlContentStats(html) {
+  if (!html) return { textLen: 0, imgCount: 0, pageBreaks: 0 };
+  const div = document.createElement('div');
+  div.innerHTML = html;
+  const textLen = (div.textContent || '').replace(/\s+/g, ' ').trim().length;
+  const imgs = Array.from(div.querySelectorAll('img')).filter((im) => {
+    const src = im.getAttribute('src') || '';
+    return src && !/^data:image\/(x-emf|x-wmf|tiff)/i.test(src);
+  });
+  const pageBreaks = div.querySelectorAll('hr[data-page-break="true"]').length;
+  return { textLen, imgCount: imgs.length, pageBreaks };
+}
+
+async function extractDocxXmlToHtml(arrayBuffer) {
+  const zip = await JSZip.loadAsync(arrayBuffer);
+  const relMap = {};
+  const fallbackMediaList = [];
+
+  // Map every renderable media file in word/media/*
+  const mediaFiles = zip.file(/^word\/media\/.+/i).sort((a, b) =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+  );
+  const pathToDataUrl = {};
+  for (const mf of mediaFiles) {
+    const extMatch = mf.name.match(/\.([^.]+)$/i);
+    const ext = (extMatch?.[1] || '').toLowerCase();
+    const mime = RENDERABLE_MEDIA_MIMES[ext];
+    if (!mime) continue;
+    const bytes = await mf.async('uint8array');
+    const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+    const norm = mf.name.replace(/^\/+/, '');
+    pathToDataUrl[norm] = dataUrl;
+    pathToDataUrl[norm.replace(/^word\//i, '')] = dataUrl;
+    fallbackMediaList.push(dataUrl);
+  }
+
+  const docFile = zip.file(/^word\/document\.xml$/i)[0] || zip.file(/^word\/document[^/]*\.xml$/i)[0];
+  if (!docFile) {
+    return {
+      html: fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join(''),
+      fallbackMediaList
+    };
+  }
+
+  // Parse ONLY the document part's own .rels file so header/footer rIds never overwrite body image rIds
+  const docFileName = docFile.name.split('/').pop();
+  const docRelCandidates = zip.file(new RegExp(`^word/_rels/${docFileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.rels$`, 'i'));
+  const relFiles = docRelCandidates.length > 0 ? docRelCandidates : zip.file(/^word\/_rels\/document[^/]*\.xml\.rels$/i);
+  const domParser = new DOMParser();
+  for (const rf of relFiles) {
+    const relXml = await rf.async('string');
+    const relDoc = domParser.parseFromString(relXml, 'application/xml');
+    const relNodes = relDoc.getElementsByTagName('*');
+    for (const rn of relNodes) {
+      if (rn.localName !== 'Relationship') continue;
+      const id = rn.getAttribute('Id');
+      const target = (rn.getAttribute('Target') || '').replace(/^\.\.\//, '').replace(/^\/+/, '');
+      const fullTarget = target.startsWith('word/') ? target : `word/${target}`;
+      const dataUrl = pathToDataUrl[fullTarget] || pathToDataUrl[target];
+      if (id && dataUrl) {
+        relMap[id] = dataUrl;
+      }
+    }
+  }
+
+  // Support embedded altChunk HTML if the docx wraps HTML
+  const afChunks = zip.file(/^word\/afchunk.*\.(html?|xhtml)$/i);
+  if (afChunks.length > 0) {
+    const htmlChunks = [];
+    for (const chunk of afChunks) {
+      htmlChunks.push(await chunk.async('string'));
+    }
+    const combined = htmlChunks.join('<hr data-page-break="true" />');
+    if (combined.trim()) return { html: combined, fallbackMediaList };
+  }
+
+  const docXml = await docFile.async('string');
+  const xmlDoc = domParser.parseFromString(docXml, 'application/xml');
+  const body = Array.from(xmlDoc.getElementsByTagName('*')).find((el) => el.localName === 'body') || xmlDoc.documentElement;
+  const parts = [];
+
+  const collectParagraphParts = (pNode) => {
+    const pPr = Array.from(pNode.children).find((c) => c.localName === 'pPr');
+    let styleVal = '';
+    let hasPageBreakBefore = false;
+    let isList = false;
+
+    if (pPr) {
+      for (const child of pPr.children) {
+        if (child.localName === 'pStyle') styleVal = (getAttrLocal(child, 'val') || '').toLowerCase();
+        if (child.localName === 'pageBreakBefore' && getAttrLocal(child, 'val') !== '0' && getAttrLocal(child, 'val') !== 'false') {
+          hasPageBreakBefore = true;
+        }
+        if (child.localName === 'numPr') isList = true;
+      }
+    }
+
+    if (hasPageBreakBefore) parts.push('<hr data-page-break="true" />');
+
+    let textBuf = '';
+    let hasBold = false;
+    const inlineImages = [];
+    const nestedBoxes = [];
+
+    const flushParagraphSegment = () => {
+      const trimmed = textBuf.trim();
+      if (trimmed) {
+        const tag =
+          styleVal === 'title' || styleVal === 'heading1' || styleVal === 'heading 1'
+            ? 'h1'
+            : styleVal === 'subtitle' || styleVal === 'heading2' || styleVal === 'heading 2'
+              ? 'h2'
+              : styleVal === 'heading3' || styleVal === 'heading 3'
+                ? 'h3'
+                : 'p';
+        const prefix = isList && tag === 'p' ? '• ' : '';
+        const inner = hasBold && tag === 'p' ? `<strong>${escapeHtml(prefix + trimmed)}</strong>` : escapeHtml(prefix + trimmed);
+        parts.push(`<${tag}>${inner}</${tag}>`);
+      }
+      textBuf = '';
+      while (inlineImages.length) {
+        parts.push(`<p><img src="${inlineImages.shift()}" /></p>`);
+      }
+    };
+
+    const walkInline = (node, runBold = false) => {
+      if (!node || node.nodeType !== 1) return;
+      const ln = node.localName;
+
+      if (ln === 'txbxContent') {
+        nestedBoxes.push(node);
+        return;
+      }
+
+      if (ln === 'AlternateContent') {
+        const choice = Array.from(node.children).find((c) => c.localName === 'Choice');
+        const fallback = Array.from(node.children).find((c) => c.localName === 'Fallback');
+        const beforeText = textBuf.length;
+        const beforeImgs = inlineImages.length;
+        const beforeBoxes = nestedBoxes.length;
+        if (choice) walkInline(choice, runBold);
+        const added =
+          textBuf.length > beforeText || inlineImages.length > beforeImgs || nestedBoxes.length > beforeBoxes;
+        if (!added && fallback) walkInline(fallback, runBold);
+        return;
+      }
+
+      if (ln === 'r') {
+        const rPr = Array.from(node.children).find((c) => c.localName === 'rPr');
+        const isB = rPr ? Array.from(rPr.children).some((c) => c.localName === 'b' && getAttrLocal(c, 'val') !== '0' && getAttrLocal(c, 'val') !== 'false') : runBold;
+        if (isB && textBuf.length === 0) hasBold = true;
+        for (const ch of node.children) walkInline(ch, isB);
+        return;
+      }
+
+      if (ln === 't' || ln === 'delText') {
+        if (ln === 't') textBuf += node.textContent || '';
+        return;
+      }
+
+      if (ln === 'tab') {
+        textBuf += '  ';
+        return;
+      }
+
+      if (ln === 'br') {
+        const brType = getAttrLocal(node, 'type');
+        if (brType === 'page') {
+          flushParagraphSegment();
+          parts.push('<hr data-page-break="true" />');
+        } else {
+          textBuf += '\n';
+        }
+        return;
+      }
+
+      if (ln === 'blip') {
+        const rId = getAttrLocal(node, 'embed') || getAttrLocal(node, 'link');
+        if (rId && relMap[rId]) inlineImages.push(relMap[rId]);
+        return;
+      }
+
+      if (ln === 'imagedata') {
+        const rId = getAttrLocal(node, 'id') || getAttrLocal(node, 'relid');
+        if (rId && relMap[rId]) inlineImages.push(relMap[rId]);
+        return;
+      }
+
+      for (const ch of node.children) walkInline(ch, runBold);
+    };
+
+    for (const ch of pNode.children) {
+      if (ch.localName !== 'pPr') walkInline(ch, false);
+    }
+    flushParagraphSegment();
+
+    for (const box of nestedBoxes) {
+      walkBlockContainer(box);
+    }
+  };
+
+  const collectTable = (tblNode) => {
+    const trNodes = Array.from(tblNode.children).filter((c) => c.localName === 'tr');
+    if (trNodes.length === 0) return;
+
+    const rowsHtml = [];
+    for (let rIdx = 0; rIdx < trNodes.length; rIdx++) {
+      const tcNodes = Array.from(trNodes[rIdx].children).filter((c) => c.localName === 'tc');
+      const cellsHtml = [];
+      for (const tc of tcNodes) {
+        const cellInner = [];
+        const imgs = Array.from(tc.getElementsByTagName('*')).filter((el) => el.localName === 'blip' || el.localName === 'imagedata');
+        const seenRids = new Set();
+        for (const im of imgs) {
+          const rId = getAttrLocal(im, 'embed') || getAttrLocal(im, 'link') || getAttrLocal(im, 'id') || getAttrLocal(im, 'relid');
+          if (rId && relMap[rId] && !seenRids.has(rId)) {
+            seenRids.add(rId);
+            cellInner.push(`<img src="${relMap[rId]}" />`);
+          }
+        }
+        const pNodes = Array.from(tc.getElementsByTagName('*')).filter((el) => el.localName === 'p');
+        const pTexts = pNodes
+          .map((pn) =>
+            Array.from(pn.getElementsByTagName('*'))
+              .filter((el) => el.localName === 't')
+              .map((t) => t.textContent || '')
+              .join('')
+              .trim()
+          )
+          .filter(Boolean);
+        if (pTexts.length) cellInner.push(escapeHtml(pTexts.join('\n')));
+        const tag = rIdx === 0 && pTexts.length > 0 && seenRids.size === 0 ? 'th' : 'td';
+        cellsHtml.push(`<${tag}>${cellInner.join('<br>')}</${tag}>`);
+      }
+      rowsHtml.push(`<tr>${cellsHtml.join('')}</tr>`);
+    }
+    parts.push(`<table><tbody>${rowsHtml.join('')}</tbody></table>`);
+  };
+
+  const walkBlockContainer = (container) => {
+    for (const ch of container.children) {
+      const ln = ch.localName;
+      if (ln === 'p') {
+        collectParagraphParts(ch);
+      } else if (ln === 'tbl') {
+        collectTable(ch);
+      } else if (ln === 'sdt' || ln === 'sdtContent' || ln === 'smartTag' || ln === 'customXml') {
+        walkBlockContainer(ch);
+      } else if (ln === 'AlternateContent') {
+        const choice = Array.from(ch.children).find((c) => c.localName === 'Choice');
+        const fallback = Array.from(ch.children).find((c) => c.localName === 'Fallback');
+        const before = parts.length;
+        if (choice) walkBlockContainer(choice);
+        if (parts.length === before && fallback) walkBlockContainer(fallback);
+      } else if (ln === 'sectPr') {
+        // Section properties appear at the end; ignore trailing divider
+      } else if (ch.children && ch.children.length > 0) {
+        walkBlockContainer(ch);
+      }
+    }
+  };
+
+  walkBlockContainer(body);
+  return { html: parts.join(''), fallbackMediaList };
+}
+
 export async function parseDocxToHtml(arrayBuffer) {
-  const res = await mammoth.convertToHtml({ arrayBuffer });
-  return res.value || '<p></p>';
+  let mammothHtml = '';
+  try {
+    const res = await mammoth.convertToHtml({ arrayBuffer });
+    mammothHtml = res.value || '';
+  } catch {
+    mammothHtml = '';
+  }
+
+  let xmlExtract = { html: '', fallbackMediaList: [] };
+  try {
+    xmlExtract = await extractDocxXmlToHtml(arrayBuffer);
+  } catch {
+    xmlExtract = { html: '', fallbackMediaList: [] };
+  }
+
+  const mStats = countHtmlContentStats(mammothHtml);
+  const xStats = countHtmlContentStats(xmlExtract.html);
+
+  let chosen = mammothHtml;
+  if (
+    !mammothHtml ||
+    xStats.imgCount > mStats.imgCount ||
+    xStats.textLen > mStats.textLen * 1.12 ||
+    xStats.pageBreaks > 0
+  ) {
+    chosen = xmlExtract.html || mammothHtml;
+  }
+
+  const finalStats = countHtmlContentStats(chosen);
+  if (finalStats.imgCount === 0 && xmlExtract.fallbackMediaList.length > 0) {
+    const mediaHtml = xmlExtract.fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join('');
+    chosen = finalStats.textLen < 40 ? mediaHtml : `${chosen}${mediaHtml}`;
+  }
+
+  return chosen || '<p></p>';
 }
 
 export async function renderHtmlToPageImages(html, format = 'image/png', presetKey = 'high') {
@@ -302,6 +629,7 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
   const marginX = Math.round(92 * scale);
   const marginY = Math.round(96 * scale);
   const maxContentWidth = pageWidth - marginX * 2;
+  const maxContentHeight = pageHeight - marginY * 2;
 
   const container = document.createElement('div');
   container.innerHTML = html;
@@ -321,19 +649,24 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
   };
 
   for (const block of blocks) {
+    if (block.type === 'pageBreak') {
+      if (cursorY > marginY + 4) pushPage();
+      continue;
+    }
+
     if (block.type === 'image') {
       try {
         const img = await loadHtmlImage(block.src);
-        const fit = Math.min(1, maxContentWidth / img.width, (pageHeight - marginY * 2) / img.height);
+        const fit = Math.min(1, maxContentWidth / Math.max(1, img.width), maxContentHeight / Math.max(1, img.height));
         const w = img.width * fit;
         const h = img.height * fit;
-        if (cursorY + h > pageHeight - marginY) pushPage();
+        if (cursorY > marginY + 4 && cursorY + h > pageHeight - marginY) pushPage();
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, marginX, cursorY, w, h);
         cursorY += h + Math.round(18 * scale);
       } catch {
-        // Ignore broken image
+        // Ignore un-renderable image (e.g. legacy EMF/WMF)
       }
       continue;
     }
@@ -341,26 +674,44 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
     if (block.type === 'table') {
       const colCount = Math.max(1, ...block.rows.map((r) => r.cells.length));
       const colW = maxContentWidth / colCount;
-      const rowH = Math.round(42 * scale);
-      const cellFont = `500 ${Math.round(16 * scale)}px "Plus Jakarta Sans", sans-serif`;
+      const cellPadX = Math.round(10 * scale);
+      const cellPadY = Math.round(10 * scale);
+      const cellPx = Math.round(16 * scale);
+      const cellLineH = Math.round(cellPx * 1.35);
 
       for (const row of block.rows) {
-        if (cursorY + rowH > pageHeight - marginY) pushPage();
-        row.cells.forEach((cellText, cIdx) => {
+        const rowFont = row.isHeader
+          ? `700 ${cellPx}px "Plus Jakarta Sans", sans-serif`
+          : `500 ${cellPx}px "Plus Jakarta Sans", sans-serif`;
+        ctx.font = rowFont;
+
+        const wrappedCells = row.cells.map((cellText) =>
+          cellText ? wrapText(ctx, cellText, Math.max(40, colW - cellPadX * 2)) : []
+        );
+        const maxLines = Math.max(1, ...wrappedCells.map((lines) => lines.length));
+        const rowH = Math.max(Math.round(38 * scale), maxLines * cellLineH + cellPadY * 2);
+
+        if (cursorY > marginY + 4 && cursorY + rowH > pageHeight - marginY) {
+          pushPage();
+          ctx.font = rowFont;
+        }
+
+        const topY = cursorY - Math.round(22 * scale);
+        row.cells.forEach((_, cIdx) => {
           const x = marginX + cIdx * colW;
           if (row.isHeader) {
             ctx.fillStyle = '#f1f5f9';
-            ctx.fillRect(x, cursorY - Math.round(28 * scale), colW, rowH);
+            ctx.fillRect(x, topY, colW, rowH);
           }
           ctx.strokeStyle = '#cbd5e1';
           ctx.lineWidth = Math.max(1, scale);
-          ctx.strokeRect(x, cursorY - Math.round(28 * scale), colW, rowH);
-          ctx.font = row.isHeader
-            ? `700 ${Math.round(16 * scale)}px "Plus Jakarta Sans", sans-serif`
-            : cellFont;
+          ctx.strokeRect(x, topY, colW, rowH);
+          ctx.font = rowFont;
           ctx.fillStyle = '#111827';
-          const clipped = cellText.length > 36 ? `${cellText.slice(0, 34)}…` : cellText;
-          ctx.fillText(clipped, x + Math.round(10 * scale), cursorY - Math.round(2 * scale));
+          const lines = wrappedCells[cIdx] || [];
+          lines.forEach((ln, lIdx) => {
+            ctx.fillText(ln, x + cellPadX, topY + cellPadY + cellPx + lIdx * cellLineH);
+          });
         });
         cursorY += rowH;
       }
@@ -381,7 +732,7 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
     const wrappedLines = wrapText(ctx, block.text, maxContentWidth - indent);
 
     for (const line of wrappedLines) {
-      if (cursorY + lineHeight > pageHeight - marginY) {
+      if (cursorY > marginY + 4 && cursorY + lineHeight > pageHeight - marginY) {
         pushPage();
         ctx.font = fontSpec;
       }
@@ -408,7 +759,7 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
 
   // Add subtle page footer numbers and serialize at requested quality
   const total = rawCanvases.length;
-  return rawCanvases.map((c, idx) => {
+  const pagesOut = rawCanvases.map((c, idx) => {
     const cctx = c.getContext('2d');
     cctx.font = `500 ${Math.round(14 * scale)}px "Plus Jakarta Sans", sans-serif`;
     cctx.fillStyle = '#94a3b8';
@@ -416,7 +767,7 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
     const w = cctx.measureText(label).width;
     cctx.fillText(label, pageWidth - marginX - w, pageHeight - Math.round(42 * scale));
 
-    return {
+    const out = {
       page: idx + 1,
       width: pageWidth,
       height: pageHeight,
@@ -424,12 +775,23 @@ export async function renderHtmlToPageImages(html, format = 'image/png', presetK
       mimeType: format,
       dataUrl: c.toDataURL(format, preset.imgQuality)
     };
+    // Release backing canvas buffers on large multi-page docs
+    c.width = 0;
+    c.height = 0;
+    return out;
   });
+  return pagesOut;
+}
+
+export async function convertHtmlToPdfWithMeta(html, presetKey = 'high') {
+  const pageImages = await renderHtmlToPageImages(html, 'image/jpeg', presetKey);
+  const bytes = await convertImagesToPdf(pageImages, 'A4', { marginMode: 'NONE' });
+  return { bytes, pageCount: pageImages.length };
 }
 
 export async function convertHtmlToPdf(html, presetKey = 'high') {
-  const pageImages = await renderHtmlToPageImages(html, 'image/png', presetKey);
-  return convertImagesToPdf(pageImages, 'A4', { marginMode: 'NONE' });
+  const { bytes } = await convertHtmlToPdfWithMeta(html, presetKey);
+  return bytes;
 }
 
 // 5. IMAGE -> HIGH-QUALITY FORMAT / UPSCALE & WORD (.docx)
@@ -974,21 +1336,68 @@ function createPaperCanvas(w, h) {
 function extractRenderBlocks(root) {
   const blocks = [];
   const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const txt = node.textContent?.trim();
+      if (txt) blocks.push({ type: 'p', text: txt });
+      return;
+    }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
+
     const tag = node.tagName.toUpperCase();
+    const style = (node.getAttribute('style') || '').toLowerCase();
+    if (
+      (tag === 'HR' && node.getAttribute('data-page-break') === 'true') ||
+      style.includes('page-break-before: always') ||
+      style.includes('break-before: page')
+    ) {
+      blocks.push({ type: 'pageBreak' });
+      return;
+    }
     if (tag === 'IMG' && node.getAttribute('src')) {
       blocks.push({ type: 'image', src: node.getAttribute('src') });
       return;
     }
     if (tag === 'TABLE') {
-      const rows = Array.from(node.querySelectorAll('tr')).map((tr) => ({
-        isHeader: tr.querySelectorAll('th').length > 0,
-        cells: Array.from(tr.querySelectorAll('th,td')).map((c) => c.textContent?.trim() || '')
-      }));
+      const trs = [];
+      for (const ch of node.children) {
+        if (ch.tagName === 'TR') trs.push(ch);
+        else if (ch.tagName === 'TBODY' || ch.tagName === 'THEAD' || ch.tagName === 'TFOOT') {
+          for (const row of ch.children) if (row.tagName === 'TR') trs.push(row);
+        }
+      }
+      const rows = [];
+      for (const tr of trs) {
+        const cellNodes = Array.from(tr.children).filter((c) => c.tagName === 'TH' || c.tagName === 'TD');
+        const rowImgs = [];
+        const cellTexts = cellNodes.map((c) => {
+          c.querySelectorAll('img').forEach((im) => {
+            const s = im.getAttribute('src');
+            if (s) rowImgs.push(s);
+          });
+          return (c.textContent || '').trim();
+        });
+        if (cellTexts.some(Boolean)) {
+          rows.push({
+            isHeader: cellNodes.some((c) => c.tagName === 'TH'),
+            cells: cellTexts
+          });
+        }
+        if (rowImgs.length > 0) {
+          if (rows.length) {
+            blocks.push({ type: 'table', rows: rows.splice(0) });
+          }
+          rowImgs.forEach((src) => blocks.push({ type: 'image', src }));
+        }
+      }
       if (rows.length) blocks.push({ type: 'table', rows });
       return;
     }
     if (tag === 'H1' || tag === 'H2' || tag === 'H3') {
+      node.querySelectorAll('img').forEach((im) => {
+        const s = im.getAttribute('src');
+        if (s) blocks.push({ type: 'image', src: s });
+      });
       const txt = node.textContent?.trim();
       if (txt) blocks.push({ type: tag.toLowerCase(), text: txt });
       return;
@@ -1007,21 +1416,34 @@ function extractRenderBlocks(root) {
       const isTask = node.getAttribute('data-type') === 'taskItem';
       const checked = node.getAttribute('data-checked') === 'true';
       const prefix = isTask ? (checked ? '[✓] ' : '[ ] ') : '• ';
-      const txt = node.textContent?.trim();
+      const directImgs = Array.from(node.querySelectorAll(':scope > img, :scope > p > img, :scope > a > img'));
+      directImgs.forEach((im) => {
+        const s = im.getAttribute('src');
+        if (s) blocks.push({ type: 'image', src: s });
+      });
+      const clone = node.cloneNode(true);
+      clone.querySelectorAll('ul, ol').forEach((nested) => nested.remove());
+      const txt = clone.textContent?.trim();
       if (txt) blocks.push({ type: 'p', text: `${prefix}${txt}`, indent: 18 });
+      Array.from(node.children)
+        .filter((c) => c.tagName === 'UL' || c.tagName === 'OL')
+        .forEach(walk);
       return;
     }
     if (tag === 'P') {
       const imgs = node.querySelectorAll('img');
-      imgs.forEach((im) => blocks.push({ type: 'image', src: im.getAttribute('src') }));
+      imgs.forEach((im) => {
+        const s = im.getAttribute('src');
+        if (s) blocks.push({ type: 'image', src: s });
+      });
       const txt = node.textContent?.trim();
       const bold = node.children.length === 1 && node.children[0].tagName === 'STRONG';
       if (txt) blocks.push({ type: 'p', text: txt, bold });
       return;
     }
-    Array.from(node.children).forEach(walk);
+    Array.from(node.childNodes).forEach(walk);
   };
-  Array.from(root.children).forEach(walk);
+  Array.from(root.childNodes).forEach(walk);
   if (blocks.length === 0 && root.textContent?.trim()) {
     blocks.push({ type: 'p', text: root.textContent.trim() });
   }
