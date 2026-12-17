@@ -499,7 +499,7 @@ async function extractDocxXmlToHtml(arrayBuffer) {
         return;
       }
 
-      if (ln === 'imagedata') {
+      if (ln === 'imagedata' || ln === 'fill') {
         const rId = getAttrLocal(node, 'id') || getAttrLocal(node, 'relid');
         if (rId && relMap[rId]) inlineImages.push(relMap[rId]);
         return;
@@ -528,7 +528,9 @@ async function extractDocxXmlToHtml(arrayBuffer) {
       const cellsHtml = [];
       for (const tc of tcNodes) {
         const cellInner = [];
-        const imgs = Array.from(tc.getElementsByTagName('*')).filter((el) => el.localName === 'blip' || el.localName === 'imagedata');
+        const imgs = Array.from(tc.getElementsByTagName('*')).filter(
+          (el) => el.localName === 'blip' || el.localName === 'imagedata' || el.localName === 'fill'
+        );
         const seenRids = new Set();
         for (const im of imgs) {
           const rId = getAttrLocal(im, 'embed') || getAttrLocal(im, 'link') || getAttrLocal(im, 'id') || getAttrLocal(im, 'relid');
@@ -613,9 +615,15 @@ export async function parseDocxToHtml(arrayBuffer) {
   }
 
   const finalStats = countHtmlContentStats(chosen);
-  if (finalStats.imgCount === 0 && xmlExtract.fallbackMediaList.length > 0) {
-    const mediaHtml = xmlExtract.fallbackMediaList.map((src) => `<p><img src="${src}" /></p>`).join('');
-    chosen = finalStats.textLen < 40 ? mediaHtml : `${chosen}${mediaHtml}`;
+  if (xmlExtract.fallbackMediaList.length > 0) {
+    const tmpDiv = document.createElement('div');
+    tmpDiv.innerHTML = chosen;
+    const usedSrcs = new Set(Array.from(tmpDiv.querySelectorAll('img')).map((im) => im.getAttribute('src') || ''));
+    const missingMedia = xmlExtract.fallbackMediaList.filter((src) => !usedSrcs.has(src));
+    if (missingMedia.length > 0 && (finalStats.imgCount === 0 || missingMedia.length >= 2)) {
+      const mediaHtml = missingMedia.map((src) => `<p><img src="${src}" /></p>`).join('');
+      chosen = finalStats.textLen < 40 && finalStats.imgCount === 0 ? mediaHtml : `${chosen}${mediaHtml}`;
+    }
   }
 
   return chosen || '<p></p>';
